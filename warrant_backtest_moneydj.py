@@ -973,6 +973,30 @@ def _moneydj_progress_suffix(done, total, started_at):
     )
 
 
+def _moneydj_cancel_pending_on_circuit(futures, handled_futures, label, done, total):
+    """
+    熔斷後立刻收手：取消還沒開始的工作，回傳迴圈還沒處理到的項目。
+
+    舊做法讓迴圈繼續把剩下上萬筆跑完——熔斷後每筆都瞬間失敗，
+    進度列的「筆/秒」因此暴衝、「剩幾分」也失真，看起來像在高速抓資料。
+    回傳依據是「迴圈還沒處理」而不是「還沒執行」：熔斷後背景執行緒
+    可能早已把剩下的工作瞬間做完（全是失敗），只看 done() 會把它們漏掉。
+    這些項目交回呼叫端記成失敗；斷點檔只記成功，所以下一輪會接著抓。
+    """
+    pending_items = []
+    for future, item in futures.items():
+        if future in handled_futures:
+            continue
+        future.cancel()
+        pending_items.append(item)
+    print(
+        f"  ⛔ {label}已熔斷，本輪結束：完成 {done:,}/{total:,}｜"
+        f"取消其餘 {len(pending_items):,} 筆，不再送出 MoneyDJ 請求。",
+        flush=True,
+    )
+    return pending_items
+
+
 def moneydj_save_rate_state():
     """本輪結束時算出下次起始速率並寫入快取；本輪沒打過 MoneyDJ 就不動。"""
     if not (USE_CACHE and MONEYDJ_RATE_STATE_ENABLED and MONEYDJ_RATE_LIMIT_ENABLED):
@@ -28598,7 +28622,9 @@ def _moneydj_scan_candidates(
             executor.submit(scan_one, warrant): warrant
             for warrant in pending_warrants
         }
+        handled_futures = set()
         for idx, future in enumerate(as_completed(futures), start=1):
+            handled_futures.add(future)
             warrant = futures[future]
             try:
                 rows, ok, latest_date = future.result()
@@ -28611,6 +28637,11 @@ def _moneydj_scan_candidates(
             else:
                 # 失敗的權證一定要記名：舊版直接丟棄，等於當天這幾檔籌碼無聲消失。
                 failed_warrants.append(warrant)
+            if _MONEYDJ_CIRCUIT_OPEN:
+                failed_warrants.extend(_moneydj_cancel_pending_on_circuit(
+                    futures, handled_futures, "API4 預篩", idx, len(pending_warrants)
+                ))
+                break
             if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(pending_warrants):
                 print(
                     f"  [{idx:,}/{len(pending_warrants):,}] API4 預篩｜候選 {len(candidates):,} 組"
@@ -28622,7 +28653,7 @@ def _moneydj_scan_candidates(
 
     # 高併發下的暫時性失敗改用低併發復原輪重試，與 API5 同等級的補救。
     for recovery_round in range(1, MONEYDJ_PRESCAN_RECOVERY_ROUNDS + 1):
-        if not failed_warrants:
+        if not failed_warrants or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 MoneyDJ API4 預篩低併發復原第 {recovery_round} 輪："
@@ -28886,7 +28917,9 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
         max_workers=min(MONEYDJ_HISTORY_WORKERS, len(candidates))
     ) as executor:
         futures = {executor.submit(fetch_one, c): c for c in candidates}
+        handled_futures = set()
         for idx, future in enumerate(as_completed(futures), start=1):
+            handled_futures.add(future)
             candidate = futures[future]
             try:
                 item, ok = future.result()
@@ -28896,6 +28929,11 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
                 unresolved.append(candidate)
             elif item:
                 fetched_items.append(item)
+            if _MONEYDJ_CIRCUIT_OPEN:
+                unresolved.extend(_moneydj_cancel_pending_on_circuit(
+                    futures, handled_futures, "repair API5 ", idx, len(candidates)
+                ))
+                break
             if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(candidates):
                 print(
                     f"  [{idx:,}/{len(candidates):,}] repair API5｜"
@@ -28905,7 +28943,7 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
                 )
 
     for recovery_round in range(1, MONEYDJ_API5_RECOVERY_ROUNDS + 1):
-        if not unresolved:
+        if not unresolved or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 repair API5 低併發復原第 {recovery_round} 輪："
@@ -29981,7 +30019,9 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
                 ): candidate
                 for candidate in fetch_candidates
             }
+            handled_futures = set()
             for idx, future in enumerate(as_completed(futures), start=1):
+                handled_futures.add(future)
                 candidate = futures[future]
                 try:
                     item, ok, status, _, attempt_count = future.result()
@@ -30006,6 +30046,11 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
                 if item:
                     fetched_items.append(item)
                 api5_ckpt_record(candidate, ok, status, item)
+                if _MONEYDJ_CIRCUIT_OPEN:
+                    request_failed_candidates.extend(_moneydj_cancel_pending_on_circuit(
+                        futures, handled_futures, "API5 當日", idx, len(fetch_candidates)
+                    ))
+                    break
                 if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(fetch_candidates):
                     print(
                         f"  [{idx:,}/{len(fetch_candidates):,}] API5 當日｜"
@@ -30021,7 +30066,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
     # 復原輪改用較低併發；全部復原後不觸發 fail-closed。
     unresolved_candidates = request_failed_candidates
     for recovery_round in range(1, MONEYDJ_API5_RECOVERY_ROUNDS + 1):
-        if not unresolved_candidates:
+        if not unresolved_candidates or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 MoneyDJ API5 低併發復原第 {recovery_round} 輪："
