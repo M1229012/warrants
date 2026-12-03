@@ -267,8 +267,8 @@ PRICE_CACHE_PATH = os.path.join(CACHE_DIR, "price_cache.csv")
 # 速度。50 → 80 預期可讓 Step3 的 2,960 秒再降三到四成。
 # 若 MoneyDJ 開始限流（分段統計會出現 API5 失敗或重試暴增），
 # 在 workflow env 加一行 MONEYDJ_HISTORY_WORKERS: 50 即可立刻退回舊值。
-MONEYDJ_HISTORY_WORKERS = max(int(os.getenv("MONEYDJ_HISTORY_WORKERS", "80")), 1)
-MONEYDJ_PRESCAN_WORKERS = max(int(os.getenv("MONEYDJ_PRESCAN_WORKERS", "60")), 1)
+MONEYDJ_HISTORY_WORKERS = max(int(os.getenv("MONEYDJ_HISTORY_WORKERS", "8")), 1)
+MONEYDJ_PRESCAN_WORKERS = max(int(os.getenv("MONEYDJ_PRESCAN_WORKERS", "8")), 1)
 MONEYDJ_RECENT_SCAN_DAYS = max(int(os.getenv("MONEYDJ_RECENT_SCAN_DAYS", "50")), 1)
 MONEYDJ_API5_HISTORY_LIMIT = max(int(os.getenv("MONEYDJ_API5_HISTORY_LIMIT", os.getenv("HISTORY_RETENTION_TRADING_DAYS", "200"))), 1)
 MONEYDJ_DAILY_API5_LIMIT = max(int(os.getenv("MONEYDJ_DAILY_API5_LIMIT", "5")), 1)
@@ -467,7 +467,7 @@ MONEYDJ_RATE_LIMIT_ENABLED = os.getenv(
 # 起始速率。實測 60 併發約在 28,000 筆後開始被擋，換算約 40~60 req/s，
 # 因此預設從 25 req/s 出發，被擋就自動減半。
 MONEYDJ_RATE_START_PER_SECOND = max(
-    float(os.getenv("MONEYDJ_RATE_START_PER_SECOND", "25")),
+    float(os.getenv("MONEYDJ_RATE_START_PER_SECOND", "5")),
     0.5,
 )
 MONEYDJ_RATE_MIN_PER_SECOND = max(
@@ -475,7 +475,7 @@ MONEYDJ_RATE_MIN_PER_SECOND = max(
     0.2,
 )
 MONEYDJ_RATE_MAX_PER_SECOND = max(
-    float(os.getenv("MONEYDJ_RATE_MAX_PER_SECOND", "60")),
+    float(os.getenv("MONEYDJ_RATE_MAX_PER_SECOND", "8")),
     MONEYDJ_RATE_START_PER_SECOND,
 )
 # 被擋一次就把速率乘上這個係數（減半）。
@@ -804,6 +804,61 @@ _MONEYDJ_RATE_TOKENS = MONEYDJ_RATE_START_PER_SECOND
 _MONEYDJ_RATE_UPDATED = time.monotonic()
 _MONEYDJ_RATE_MIN_SEEN = MONEYDJ_RATE_START_PER_SECOND
 _MONEYDJ_RATE_WAIT_SECONDS = 0.0
+
+# ── 429 專用：長冷卻、Retry-After、熔斷 ─────────────────────────────
+# MoneyDJ 開始直接回 HTTP 429（WAF／閘道限流）。封鎖期間持續請求通常會延長封鎖，
+# 因此 429 改用獨立的長冷卻（120→240→480 秒），並優先遵守對方給的 Retry-After。
+# 連續 N 次 429 事件仍無任何成功就熔斷：之後的 MoneyDJ 請求立即失敗，
+# 交給既有的 fail-closed／降級模式處理，不再持續撞牆。設 0 可關閉熔斷。
+MONEYDJ_429_BASE_COOLDOWN = max(
+    float(os.getenv("MONEYDJ_429_BASE_COOLDOWN", "120")),
+    1.0,
+)
+MONEYDJ_429_MAX_COOLDOWN = max(
+    float(os.getenv("MONEYDJ_429_MAX_COOLDOWN", "900")),
+    MONEYDJ_429_BASE_COOLDOWN,
+)
+MONEYDJ_CIRCUIT_ABORT_AFTER = max(
+    int(os.getenv("MONEYDJ_CIRCUIT_ABORT_AFTER", "4")),
+    0,
+)
+_MONEYDJ_CONSECUTIVE_429 = 0        # 連續 429 事件數（任一成功即歸零）
+_MONEYDJ_CIRCUIT_OPEN = False       # True＝已熔斷，MoneyDJ 請求直接失敗
+_MONEYDJ_429_HEADERS_PRINTED = False
+
+
+def _moneydj_retry_after_seconds(response):
+    """讀取 429 回應的 Retry-After（秒數或 HTTP 日期）；沒有就回 None。"""
+    if response is None:
+        return None
+    value = str(response.headers.get("Retry-After", "") or "").strip()
+    if not value:
+        return None
+    try:
+        return max(float(value), 0.0)
+    except ValueError:
+        try:
+            from email.utils import parsedate_to_datetime
+            retry_dt = parsedate_to_datetime(value)
+            return max((retry_dt - datetime.now(retry_dt.tzinfo)).total_seconds(), 0.0)
+        except Exception:
+            return None
+
+
+def _moneydj_log_429_headers_once(api, response):
+    """第一次遇到 429 時印出回應標頭，用來判斷對方的限流規則。"""
+    global _MONEYDJ_429_HEADERS_PRINTED
+    if response is None:
+        return
+    with _MONEYDJ_THROTTLE_LOCK:
+        if _MONEYDJ_429_HEADERS_PRINTED:
+            return
+        _MONEYDJ_429_HEADERS_PRINTED = True
+    try:
+        headers = {k: v for k, v in response.headers.items() if k.lower() != "set-cookie"}
+    except Exception:
+        headers = {}
+    print(f"  🔎 MoneyDJ {api} 第一次 HTTP 429 回應標頭：{headers}", flush=True)
 
 
 class MoneyDJThrottledError(RuntimeError):
@@ -26887,6 +26942,9 @@ def _moneydj_wait_if_throttled():
 
     waited_total = 0.0
     while True:
+        # 已熔斷：不必等滿冷卻，讓請求直接以失敗收場。
+        if _MONEYDJ_CIRCUIT_OPEN:
+            break
         with _MONEYDJ_THROTTLE_LOCK:
             remaining = _MONEYDJ_THROTTLE_UNTIL - time.monotonic()
         if remaining <= 0:
@@ -26903,7 +26961,7 @@ def _moneydj_wait_if_throttled():
             _MONEYDJ_THROTTLE_WAIT_SECONDS += waited_total
 
 
-def _moneydj_trigger_throttle(api, kind, status, elapsed):
+def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
     """
     升一級冷卻，並把冷卻截止時間推給所有執行緒共用。
 
@@ -26916,14 +26974,19 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed):
       舊版把這 20 次當成 20 個獨立事件 → 等級一次衝到頂、
       速率被連砍 20 次半（25→2.0），冷卻截止時間又被一路往後推，
       形成「永遠醒不過來」的死循環。
+
+    HTTP 429 改用獨立的長冷卻（MONEYDJ_429_BASE_COOLDOWN 起跳、每次加倍），
+    並遵守 Retry-After；連續 MONEYDJ_CIRCUIT_ABORT_AFTER 次 429 事件就熔斷。
     """
     global _MONEYDJ_THROTTLE_UNTIL, _MONEYDJ_THROTTLE_LEVEL
     global _MONEYDJ_THROTTLE_HITS, _MONEYDJ_SUCCESS_STREAK
     global _MONEYDJ_THROTTLE_LAST_ESCALATE, _MONEYDJ_THROTTLE_DUPLICATES
+    global _MONEYDJ_CONSECUTIVE_429, _MONEYDJ_CIRCUIT_OPEN
 
     if not MONEYDJ_THROTTLE_DETECT_ENABLED:
         return False
 
+    circuit_just_opened = False
     with _MONEYDJ_THROTTLE_LOCK:
         _MONEYDJ_SUCCESS_STREAK = 0
         _MONEYDJ_THROTTLE_HITS += 1
@@ -26943,11 +27006,29 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed):
                 MONEYDJ_THROTTLE_MAX_LEVEL,
             )
             _MONEYDJ_THROTTLE_LAST_ESCALATE = now
+            if status == 429:
+                _MONEYDJ_CONSECUTIVE_429 += 1
+                if (
+                    MONEYDJ_CIRCUIT_ABORT_AFTER > 0
+                    and _MONEYDJ_CONSECUTIVE_429 >= MONEYDJ_CIRCUIT_ABORT_AFTER
+                    and not _MONEYDJ_CIRCUIT_OPEN
+                ):
+                    _MONEYDJ_CIRCUIT_OPEN = True
+                    circuit_just_opened = True
 
-        cooldown = min(
-            MONEYDJ_THROTTLE_BASE_COOLDOWN * (2 ** (_MONEYDJ_THROTTLE_LEVEL - 1)),
-            MONEYDJ_THROTTLE_MAX_COOLDOWN,
-        )
+        if status == 429:
+            step = max(_MONEYDJ_CONSECUTIVE_429, 1)
+            cooldown = min(
+                MONEYDJ_429_BASE_COOLDOWN * (2 ** (step - 1)),
+                MONEYDJ_429_MAX_COOLDOWN,
+            )
+        else:
+            cooldown = min(
+                MONEYDJ_THROTTLE_BASE_COOLDOWN * (2 ** (_MONEYDJ_THROTTLE_LEVEL - 1)),
+                MONEYDJ_THROTTLE_MAX_COOLDOWN,
+            )
+        if retry_after:
+            cooldown = max(cooldown, min(float(retry_after), MONEYDJ_429_MAX_COOLDOWN))
         # 只延後、不提前。重複回報也要重新蓋上冷卻，否則等級沒升、
         # 冷卻又已過期，執行緒會回到迴圈頂端立刻再撞一次，變成空轉。
         # 同一批醒來的執行緒相隔僅一兩秒，所以截止時間最多只會漂移那一兩秒。
@@ -26955,8 +27036,21 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed):
         level = _MONEYDJ_THROTTLE_LEVEL
         hits = _MONEYDJ_THROTTLE_HITS
         duplicates = _MONEYDJ_THROTTLE_DUPLICATES
+        consecutive_429 = _MONEYDJ_CONSECUTIVE_429
 
     count_event("MoneyDJ 觸發全域限流冷卻")
+
+    if circuit_just_opened:
+        count_event("MoneyDJ 429 熔斷")
+        print(
+            f"  ⛔ MoneyDJ 連續 {consecutive_429} 次 HTTP 429 仍未恢復，已熔斷："
+            "之後的 MoneyDJ 請求直接失敗，不再持續撞牆。\n"
+            "     本輪會依既有規則 fail-closed（不寫入半套資料，必要時走降級模式），"
+            "請稍後再重跑。",
+            flush=True,
+        )
+        return False
+
     if duplicate:
         count_event("MoneyDJ 限流重複回報（同一事件，不再升級）")
         return False
@@ -26965,7 +27059,9 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed):
         f"  🚦 MoneyDJ 疑似限流｜{api} {kind}"
         + (f" HTTP {status}" if status else "")
         + f"｜本次耗時 {elapsed:.1f}s｜冷卻等級 {level}/{MONEYDJ_THROTTLE_MAX_LEVEL}"
-        f"｜全部執行緒暫停 {cooldown:.0f} 秒｜累計觸發 {hits:,} 次"
+        + (f"｜連續429 {consecutive_429}/{MONEYDJ_CIRCUIT_ABORT_AFTER}" if status == 429 else "")
+        + (f"｜Retry-After {retry_after:.0f}s" if retry_after else "")
+        + f"｜全部執行緒暫停 {cooldown:.0f} 秒｜累計觸發 {hits:,} 次"
         + (f"（另有 {duplicates:,} 次為同一事件重複回報）" if duplicates else ""),
         flush=True,
     )
@@ -26974,7 +27070,11 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed):
 
 def _moneydj_note_success(api, elapsed):
     """成功也要看耗時：健康 0.34 秒 vs 節流 65.7 秒，慢回應是最早的預警。"""
-    global _MONEYDJ_THROTTLE_LEVEL, _MONEYDJ_SUCCESS_STREAK
+    global _MONEYDJ_THROTTLE_LEVEL, _MONEYDJ_SUCCESS_STREAK, _MONEYDJ_CONSECUTIVE_429
+
+    # 任何一次成功都代表 429 封鎖已解除，連續 429 計數歸零。
+    with _MONEYDJ_THROTTLE_LOCK:
+        _MONEYDJ_CONSECUTIVE_429 = 0
 
     if elapsed >= MONEYDJ_THROTTLE_SLOW_SECONDS:
         with _MONEYDJ_HEALTH_LOCK:
@@ -27093,9 +27193,14 @@ def _moneydj_request_rows(api, url, required_fields):
     attempt = 0
     hold_on_hits = 0
     while attempt < max_attempts:
+        # 已熔斷（連續 429）：不再發出請求，直接回報失敗。
+        if _MONEYDJ_CIRCUIT_OPEN:
+            return [], False
         attempt += 1
-        count_event(f"MoneyDJ {api} HTTP 請求")
         _moneydj_wait_if_throttled()
+        if _MONEYDJ_CIRCUIT_OPEN:
+            return [], False
+        count_event(f"MoneyDJ {api} HTTP 請求")
         _moneydj_rate_limit_wait()
 
         response = None
@@ -27129,6 +27234,11 @@ def _moneydj_request_rows(api, url, required_fields):
             kind, status = _moneydj_classify_failure(exc, response, elapsed)
             _moneydj_record_outcome(True, kind=kind, status=status, elapsed=elapsed)
 
+            retry_after = None
+            if status == 429:
+                retry_after = _moneydj_retry_after_seconds(response)
+                _moneydj_log_429_headers_once(api, response)
+
             if kind == "hold_on":
                 hold_on_hits += 1
                 _moneydj_note_hold_on()
@@ -27147,7 +27257,9 @@ def _moneydj_request_rows(api, url, required_fields):
             _moneydj_note_failure(api, kind, status, elapsed, url, response, exc, attempt)
 
             if _moneydj_should_throttle(kind, status, elapsed):
-                if _moneydj_trigger_throttle(api, kind, status, elapsed):
+                if _moneydj_trigger_throttle(
+                    api, kind, status, elapsed, retry_after=retry_after
+                ):
                     _moneydj_rate_backoff(f"{kind}"
                                           + (f" HTTP {status}" if status else ""))
 
