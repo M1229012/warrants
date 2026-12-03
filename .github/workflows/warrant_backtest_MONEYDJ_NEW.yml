@@ -150,7 +150,11 @@ jobs:
       # 歷史快取與 Google Sheet 不動，下一次執行自動接續；湊齊目標日才寫入。
       # ============================================================
       MONEYDJ_RUN_BUDGET_MINUTES: "270"
-      MONEYDJ_RATE_STATE_ENABLED: "1"
+      # 0＝本輪不沿用上次學到的速率，直接用上面的 MONEYDJ_RATE_START_PER_SECOND 試跑；
+      #    確認速率後改回 "1" 讓程式繼續自動學習。
+      MONEYDJ_RATE_STATE_ENABLED: "0"
+      # MoneyDJ 進度每幾筆印一行（含實際速度、429 次數、預估剩餘時間）。
+      MONEYDJ_PROGRESS_EVERY: "100"
       MONEYDJ_RATE_AFTER_429_FACTOR: "0.6"
       MONEYDJ_RATE_PROBE_UP_FACTOR: "1.2"
       MONEYDJ_RATE_PROBE_MIN_SUCCESSES: "1000"
@@ -450,7 +454,8 @@ jobs:
 
           # 退出碼 3＝限額內分段執行的其中一段：進度已存斷點，不是錯誤。
           set +e
-          python "$SCRIPT_PATH"
+          # -u：輸出不緩衝，log 才會即時出現在網頁／手機上。
+          python -u "$SCRIPT_PATH"
           rc=$?
           set -e
           if [[ $rc -eq 3 ]]; then
