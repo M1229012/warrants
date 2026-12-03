@@ -93,8 +93,8 @@ jobs:
 
       # daily 目標日改用 API6「by 區間」精準查詢（d=e=目標日），
       # 一次命中，不必再用 5→50→200 筆逐步擴大回查。
-      MONEYDJ_DAILY_USE_API6: "1"
-      MONEYDJ_DYNAMIC_HASH_ENABLED: "1"
+      MONEYDJ_DAILY_USE_API6: "0"
+      MONEYDJ_DYNAMIC_HASH_ENABLED: "0"
 
       # ============================================================
       # MoneyDJ 併發與限流
