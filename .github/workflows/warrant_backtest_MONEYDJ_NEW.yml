@@ -104,9 +104,11 @@ jobs:
       #   25 req/s → 約 4,000 筆就被擋，之後全程卡在冷卻
       # 門檻落在 15~25 之間。15 是已知安全值，MAX 也鎖在 15，
       # 不讓自動回升把速率推回危險區。
+      # 【2026/12 更新】MoneyDJ 改回 HTTP 429（新增限流規則），15 req/s 已不安全，
+      # 降到 5 req/s 起跳、最高 8；被擋時自動減半，最低 2。
       # ============================================================
-      MONEYDJ_PRESCAN_WORKERS: "20"
-      MONEYDJ_HISTORY_WORKERS: "20"
+      MONEYDJ_PRESCAN_WORKERS: "8"
+      MONEYDJ_HISTORY_WORKERS: "8"
       MONEYDJ_RECENT_SCAN_DAYS: "50"
       MONEYDJ_API5_HISTORY_LIMIT: "200"
       MONEYDJ_MAX_RETRIES: "3"
@@ -114,9 +116,9 @@ jobs:
 
       # 全域速率限制：被擋就自動減半，連續成功再緩慢回升。
       MONEYDJ_RATE_LIMIT_ENABLED: "1"
-      MONEYDJ_RATE_START_PER_SECOND: "15"
-      MONEYDJ_RATE_MIN_PER_SECOND: "5"
-      MONEYDJ_RATE_MAX_PER_SECOND: "15"
+      MONEYDJ_RATE_START_PER_SECOND: "5"
+      MONEYDJ_RATE_MIN_PER_SECOND: "2"
+      MONEYDJ_RATE_MAX_PER_SECOND: "8"
 
       # 限流偵測：
       #   HTTP 200 但 Content-Type 不是 json → 限流頁（57B 請稍候／22KB HTML）
@@ -128,6 +130,12 @@ jobs:
       MONEYDJ_THROTTLE_MAX_COOLDOWN: "45"
       MONEYDJ_HOLD_ON_EXTRA_ATTEMPTS: "6"
       MONEYDJ_FAILURE_SAMPLE_PRINTS: "3"
+
+      # HTTP 429 專用：長冷卻 120→240→480 秒（有 Retry-After 就照它），
+      # 連續 4 次 429 仍沒有任何成功就熔斷，交給 fail-closed／降級模式，不再一直撞牆。
+      MONEYDJ_429_BASE_COOLDOWN: "120"
+      MONEYDJ_429_MAX_COOLDOWN: "900"
+      MONEYDJ_CIRCUIT_ABORT_AFTER: "4"
 
       # API5 前置探測：跑大量請求前先確認對方活著，掛了 30 秒內收手。
       MONEYDJ_API5_PREFLIGHT_ENABLED: "1"
