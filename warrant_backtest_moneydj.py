@@ -951,6 +951,28 @@ def _moneydj_load_rate_state():
         print(f"  ⚠️ MoneyDJ 速率記錄讀取失敗，改用預設：{type(exc).__name__}: {exc}")
 
 
+MONEYDJ_PROGRESS_EVERY = max(int(os.getenv("MONEYDJ_PROGRESS_EVERY", "100")), 1)
+
+
+def _moneydj_progress_suffix(done, total, started_at):
+    """進度列尾巴：實際速度、設定速率、本輪 429 次數、預估剩餘時間、台灣時間。"""
+    elapsed = max(time.time() - started_at, 0.001)
+    speed = done / elapsed
+    remaining = max(int(total) - int(done), 0)
+    if speed > 0:
+        eta_minutes = remaining / speed / 60
+        eta_text = (
+            f"{eta_minutes / 60:.1f} 小時" if eta_minutes >= 90 else f"{eta_minutes:.0f} 分"
+        )
+    else:
+        eta_text = "-"
+    tw_now = (datetime.utcnow() + timedelta(hours=8)).strftime("%H:%M")
+    return (
+        f"｜{speed:.2f} 筆/秒（設定 {_MONEYDJ_RATE_PER_SECOND:.2f}）"
+        f"｜429 {_MONEYDJ_RUN_429_EVENTS} 次｜剩 {eta_text}｜{tw_now}"
+    )
+
+
 def moneydj_save_rate_state():
     """本輪結束時算出下次起始速率並寫入快取；本輪沒打過 MoneyDJ 就不動。"""
     if not (USE_CACHE and MONEYDJ_RATE_STATE_ENABLED and MONEYDJ_RATE_LIMIT_ENABLED):
@@ -28570,6 +28592,7 @@ def _moneydj_scan_candidates(
     else:
         pending_warrants = scan_warrants
 
+    progress_started_at = time.time()
     with ThreadPoolExecutor(max_workers=min(MONEYDJ_PRESCAN_WORKERS, max(len(pending_warrants), 1))) as executor:
         futures = {
             executor.submit(scan_one, warrant): warrant
@@ -28588,8 +28611,12 @@ def _moneydj_scan_candidates(
             else:
                 # 失敗的權證一定要記名：舊版直接丟棄，等於當天這幾檔籌碼無聲消失。
                 failed_warrants.append(warrant)
-            if idx % 1000 == 0:
-                print(f"  [{idx:,}/{len(pending_warrants):,}] MoneyDJ API4 預篩中｜候選 {len(candidates):,} 組")
+            if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(pending_warrants):
+                print(
+                    f"  [{idx:,}/{len(pending_warrants):,}] API4 預篩｜候選 {len(candidates):,} 組"
+                    + _moneydj_progress_suffix(idx, len(pending_warrants), progress_started_at),
+                    flush=True,
+                )
     _save_prescan_checkpoint(checkpoint_signature, checkpoint_done)
     checkpoint_dirty = 0
 
@@ -28854,6 +28881,7 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
             history_limit=MONEYDJ_API5_HISTORY_LIMIT,
         )
 
+    progress_started_at = time.time()
     with ThreadPoolExecutor(
         max_workers=min(MONEYDJ_HISTORY_WORKERS, len(candidates))
     ) as executor:
@@ -28868,10 +28896,12 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
                 unresolved.append(candidate)
             elif item:
                 fetched_items.append(item)
-            if idx % 500 == 0:
+            if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(candidates):
                 print(
-                    f"  [{idx:,}/{len(candidates):,}] repair API5 歷史抓取中｜"
-                    f"有效 {len(fetched_items):,}｜暫時失敗 {len(unresolved):,}"
+                    f"  [{idx:,}/{len(candidates):,}] repair API5｜"
+                    f"有效 {len(fetched_items):,}｜失敗 {len(unresolved):,}"
+                    + _moneydj_progress_suffix(idx, len(candidates), progress_started_at),
+                    flush=True,
                 )
 
     for recovery_round in range(1, MONEYDJ_API5_RECOVERY_ROUNDS + 1):
@@ -29941,6 +29971,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
             api5_ckpt_dirty = 0
 
     if fetch_candidates:
+        progress_started_at = time.time()
         with ThreadPoolExecutor(max_workers=min(MONEYDJ_HISTORY_WORKERS, len(fetch_candidates))) as executor:
             futures = {
                 executor.submit(
@@ -29975,11 +30006,13 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
                 if item:
                     fetched_items.append(item)
                 api5_ckpt_record(candidate, ok, status, item)
-                if idx % 200 == 0:
+                if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(fetch_candidates):
                     print(
-                        f"  [{idx:,}/{len(fetch_candidates):,}] MoneyDJ API5 當日抓取中｜"
-                        f"有效 {len(fetched_items):,}｜暫時失敗 {len(request_failed_candidates):,}｜"
-                        f"擴大後仍無目標日 {_MONEYDJ_API5_MISSING_TARGET_COUNT:,}"
+                        f"  [{idx:,}/{len(fetch_candidates):,}] API5 當日｜"
+                        f"有效 {len(fetched_items):,}｜失敗 {len(request_failed_candidates):,}｜"
+                        f"無目標日 {_MONEYDJ_API5_MISSING_TARGET_COUNT:,}"
+                        + _moneydj_progress_suffix(idx, len(fetch_candidates), progress_started_at),
+                        flush=True,
                     )
 
     api5_ckpt_flush()
