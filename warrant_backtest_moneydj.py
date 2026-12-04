@@ -798,6 +798,7 @@ _MONEYDJ_FAILED_TARGETS = Counter()
 _MONEYDJ_HOLD_ON_COUNT = 0
 
 # ── 全域速率限制狀態（token bucket，所有執行緒共用）──────────────
+_MONEYDJ_DAILY_PROBE_ACTIVE = False
 _MONEYDJ_RATE_LOCK = threading.Lock()
 _MONEYDJ_RATE_PER_SECOND = MONEYDJ_RATE_START_PER_SECOND
 _MONEYDJ_RATE_TOKENS = MONEYDJ_RATE_START_PER_SECOND
@@ -973,6 +974,30 @@ def _moneydj_progress_suffix(done, total, started_at):
     )
 
 
+def _moneydj_cancel_pending_on_circuit(futures, handled_futures, label, done, total):
+    """
+    熔斷後立刻收手：取消還沒開始的工作，回傳迴圈還沒處理到的項目。
+
+    舊做法讓迴圈繼續把剩下上萬筆跑完——熔斷後每筆都瞬間失敗，
+    進度列的「筆/秒」因此暴衝、「剩幾分」也失真，看起來像在高速抓資料。
+    回傳依據是「迴圈還沒處理」而不是「還沒執行」：熔斷後背景執行緒
+    可能早已把剩下的工作瞬間做完（全是失敗），只看 done() 會把它們漏掉。
+    這些項目交回呼叫端記成失敗；斷點檔只記成功，所以下一輪會接著抓。
+    """
+    pending_items = []
+    for future, item in futures.items():
+        if future in handled_futures:
+            continue
+        future.cancel()
+        pending_items.append(item)
+    print(
+        f"  ⛔ {label}已熔斷，本輪結束：完成 {done:,}/{total:,}｜"
+        f"取消其餘 {len(pending_items):,} 筆，不再送出 MoneyDJ 請求。",
+        flush=True,
+    )
+    return pending_items
+
+
 def moneydj_save_rate_state():
     """本輪結束時算出下次起始速率並寫入快取；本輪沒打過 MoneyDJ 就不動。"""
     if not (USE_CACHE and MONEYDJ_RATE_STATE_ENABLED and MONEYDJ_RATE_LIMIT_ENABLED):
@@ -1094,7 +1119,8 @@ def _moneydj_rate_limit_wait():
             rate = _MONEYDJ_RATE_PER_SECOND
             # 桶子容量＝一秒份的 token，避免累積太多造成瞬間爆衝；
             # 至少保留 1 個 token 的容量，否則速率低於 1 req/s 時會永遠等不到。
-            _MONEYDJ_RATE_TOKENS = min(max(rate, 1.0), _MONEYDJ_RATE_TOKENS + elapsed * rate)
+            capacity = 1.0 if _MONEYDJ_DAILY_PROBE_ACTIVE else max(rate, 1.0)
+            _MONEYDJ_RATE_TOKENS = min(capacity, _MONEYDJ_RATE_TOKENS + elapsed * rate)
             if _MONEYDJ_RATE_TOKENS >= 1.0:
                 _MONEYDJ_RATE_TOKENS -= 1.0
                 break
@@ -28598,7 +28624,9 @@ def _moneydj_scan_candidates(
             executor.submit(scan_one, warrant): warrant
             for warrant in pending_warrants
         }
+        handled_futures = set()
         for idx, future in enumerate(as_completed(futures), start=1):
+            handled_futures.add(future)
             warrant = futures[future]
             try:
                 rows, ok, latest_date = future.result()
@@ -28611,6 +28639,11 @@ def _moneydj_scan_candidates(
             else:
                 # 失敗的權證一定要記名：舊版直接丟棄，等於當天這幾檔籌碼無聲消失。
                 failed_warrants.append(warrant)
+            if _MONEYDJ_CIRCUIT_OPEN:
+                failed_warrants.extend(_moneydj_cancel_pending_on_circuit(
+                    futures, handled_futures, "API4 預篩", idx, len(pending_warrants)
+                ))
+                break
             if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(pending_warrants):
                 print(
                     f"  [{idx:,}/{len(pending_warrants):,}] API4 預篩｜候選 {len(candidates):,} 組"
@@ -28622,7 +28655,7 @@ def _moneydj_scan_candidates(
 
     # 高併發下的暫時性失敗改用低併發復原輪重試，與 API5 同等級的補救。
     for recovery_round in range(1, MONEYDJ_PRESCAN_RECOVERY_ROUNDS + 1):
-        if not failed_warrants:
+        if not failed_warrants or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 MoneyDJ API4 預篩低併發復原第 {recovery_round} 輪："
@@ -28886,7 +28919,9 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
         max_workers=min(MONEYDJ_HISTORY_WORKERS, len(candidates))
     ) as executor:
         futures = {executor.submit(fetch_one, c): c for c in candidates}
+        handled_futures = set()
         for idx, future in enumerate(as_completed(futures), start=1):
+            handled_futures.add(future)
             candidate = futures[future]
             try:
                 item, ok = future.result()
@@ -28896,6 +28931,11 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
                 unresolved.append(candidate)
             elif item:
                 fetched_items.append(item)
+            if _MONEYDJ_CIRCUIT_OPEN:
+                unresolved.extend(_moneydj_cancel_pending_on_circuit(
+                    futures, handled_futures, "repair API5 ", idx, len(candidates)
+                ))
+                break
             if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(candidates):
                 print(
                     f"  [{idx:,}/{len(candidates):,}] repair API5｜"
@@ -28905,7 +28945,7 @@ def rebuild_full_history_from_moneydj(warrants, broker_map, history_df, target_d
                 )
 
     for recovery_round in range(1, MONEYDJ_API5_RECOVERY_ROUNDS + 1):
-        if not unresolved:
+        if not unresolved or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 repair API5 低併發復原第 {recovery_round} 輪："
@@ -29981,7 +30021,9 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
                 ): candidate
                 for candidate in fetch_candidates
             }
+            handled_futures = set()
             for idx, future in enumerate(as_completed(futures), start=1):
+                handled_futures.add(future)
                 candidate = futures[future]
                 try:
                     item, ok, status, _, attempt_count = future.result()
@@ -30006,6 +30048,11 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
                 if item:
                     fetched_items.append(item)
                 api5_ckpt_record(candidate, ok, status, item)
+                if _MONEYDJ_CIRCUIT_OPEN:
+                    request_failed_candidates.extend(_moneydj_cancel_pending_on_circuit(
+                        futures, handled_futures, "API5 當日", idx, len(fetch_candidates)
+                    ))
+                    break
                 if idx % MONEYDJ_PROGRESS_EVERY == 0 or idx == len(fetch_candidates):
                     print(
                         f"  [{idx:,}/{len(fetch_candidates):,}] API5 當日｜"
@@ -30021,7 +30068,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
     # 復原輪改用較低併發；全部復原後不觸發 fail-closed。
     unresolved_candidates = request_failed_candidates
     for recovery_round in range(1, MONEYDJ_API5_RECOVERY_ROUNDS + 1):
-        if not unresolved_candidates:
+        if not unresolved_candidates or _MONEYDJ_CIRCUIT_OPEN:
             break
         print(
             f"  🔁 MoneyDJ API5 低併發復原第 {recovery_round} 輪："
@@ -30393,6 +30440,154 @@ def moneydj_report_partial_progress(target_date):
     return EXIT_CODE_PARTIAL
 
 
+def _moneydj_probe_daily_rate(target_date, codes):
+    """Test a bounded sample and return the highest verified rate and any cooldown."""
+    ceiling = min(MONEYDJ_RATE_MAX_PER_SECOND, 2.0)
+    rates = sorted({min(rate, ceiling) for rate in (0.36, 0.60, 1.00, 1.50, 2.00)})
+    previous_start = None
+    verified_rate = None
+    cooldown = 0.0
+    print(f"【MoneyDJ API4 測速】{target_date}｜每階 {len(codes)} 檔｜最多 {len(codes) * len(rates)} 次請求", flush=True)
+
+    # A fresh Session reuses connections and has no automatic HTTP retries.
+    with requests.Session() as session:
+        for rate in rates:
+            statuses = Counter()
+            latencies = []
+            valid = 0
+            with_rows = 0
+            consecutive_errors = 0
+            stage_start = None
+            stop_reason = ""
+            for code in codes:
+                _moneydj_check_run_budget()
+                if _MONEYDJ_CIRCUIT_OPEN:
+                    return None, 0.0
+                if previous_start is not None:
+                    time.sleep(max(0.0, previous_start + 1 / rate - time.monotonic()))
+                previous_start = time.monotonic()
+                if stage_start is None:
+                    stage_start = previous_start
+                url = MONEYDJ_API4_URL.format(code=code, start=target_date, end=target_date)
+                accepted = False
+                try:
+                    response = session.get(
+                        url, headers=MONEYDJ_HEADERS, timeout=(5, 10), allow_redirects=False
+                    )
+                    status = response.status_code
+                    statuses[status] += 1
+                    label = f"HTTP {status}"
+                    if status in (403, 429, 503):
+                        retry_after = response.headers.get("Retry-After", "").strip() or "未提供"
+                        stop_reason = f"HTTP {status}｜Retry-After={retry_after}"
+                        cooldown = max(
+                            MONEYDJ_429_BASE_COOLDOWN,
+                            _moneydj_retry_after_seconds(response) or 0.0,
+                        )
+                        if status == 403:
+                            verified_rate = None
+                    elif status == 200:
+                        not_data, _ = _moneydj_response_is_not_data(response)
+                        if not_data:
+                            stop_reason = "HTTP 200 回傳非資料頁"
+                            label += " 非資料頁"
+                            cooldown = MONEYDJ_429_BASE_COOLDOWN
+                        else:
+                            try:
+                                rows = _moneydj_json_rows(
+                                    response.content, required_fields=("V1", "V2"), source_name="API4"
+                                )
+                            except (ValueError, MoneyDJThrottledError):
+                                label += " 格式異常"
+                            else:
+                                valid += 1
+                                with_rows += bool(rows)
+                                label += f" 有效資料列 {len(rows)}"
+                                accepted = True
+                except requests.RequestException as exc:
+                    statuses["連線錯誤"] += 1
+                    label = type(exc).__name__
+
+                elapsed = time.monotonic() - previous_start
+                latencies.append(elapsed)
+                print(f"  設定 {rate:.2f} req/s｜{code}｜{label}｜{elapsed:.2f} 秒", flush=True)
+                consecutive_errors = 0 if accepted else consecutive_errors + 1
+                if stop_reason:
+                    break
+                if consecutive_errors >= 2:
+                    stop_reason = "連續兩筆回應異常"
+                    break
+
+            duration = max(time.monotonic() - stage_start, len(latencies) / rate)
+            launch_rate = (
+                (len(latencies) - 1) / max(previous_start - stage_start, 0.001)
+                if len(latencies) > 1 else 0.0
+            )
+            counts = ", ".join(f"{status}×{count}" for status, count in statuses.items())
+            print(
+                f"【測速摘要】設定 {rate:.2f} req/s｜完成 {valid}/{len(latencies)}"
+                f"｜有資料 {with_rows}｜實際送出 {launch_rate:.2f} req/s"
+                f"｜有效速度 {valid / duration:.2f} 筆/秒"
+                f"｜平均每筆 {sum(latencies) / len(latencies):.2f} 秒｜{counts}",
+                flush=True,
+            )
+            if stop_reason or valid < len(codes) - 1 or not with_rows or launch_rate < rate * 0.85:
+                reason = stop_reason or "有效樣本不足、樣本無資料或達不到設定速率"
+                print(f"【測速停止升速】{reason}。", flush=True)
+                break
+            verified_rate = rate
+
+    return verified_rate, cooldown
+
+
+def _moneydj_apply_daily_probe(warrants, target_date, history_df):
+    global MONEYDJ_RATE_MIN_PER_SECOND, MONEYDJ_RATE_MAX_PER_SECOND
+    global _MONEYDJ_RATE_PER_SECOND, _MONEYDJ_RATE_RUN_START, _MONEYDJ_RATE_MIN_SEEN
+    global _MONEYDJ_RATE_TOKENS, _MONEYDJ_RATE_UPDATED
+    global _MONEYDJ_DAILY_PROBE_ACTIVE
+
+    codes = _moneydj_wait_probe_codes(warrants, target_date, history_df=history_df)[:8]
+    if len(codes) < 4:
+        print("【MoneyDJ 測速】有效樣本不足，沿用目前速率與原有抓取流程。", flush=True)
+        return True
+
+    _moneydj_wait_if_throttled()
+    if _MONEYDJ_CIRCUIT_OPEN:
+        return False
+    rate, cooldown = _moneydj_probe_daily_rate(target_date, codes)
+    if rate is None:
+        print("【MoneyDJ 測速】沒有通過測試的速度，本輪暫停正式抓取。", flush=True)
+        return False
+
+    # Honor the full server cooldown or stop when it exceeds this run's budget.
+    deadline = time.monotonic() + cooldown
+    if cooldown and cooldown > MONEYDJ_429_MAX_COOLDOWN:
+        print(f"【MoneyDJ 測速】冷卻需 {cooldown:.0f} 秒，超過本輪允許的等待。", flush=True)
+        return False
+    if cooldown:
+        print(f"【MoneyDJ 測速】冷卻 {cooldown:.0f} 秒後，以 {rate:.2f} req/s 接續。", flush=True)
+    while True:
+        _moneydj_check_run_budget()
+        if _MONEYDJ_CIRCUIT_OPEN:
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(remaining, 2.0))
+
+    with _MONEYDJ_RATE_LOCK:
+        MONEYDJ_RATE_MIN_PER_SECOND = min(MONEYDJ_RATE_MIN_PER_SECOND, rate)
+        MONEYDJ_RATE_MAX_PER_SECOND = rate
+        _MONEYDJ_RATE_PER_SECOND = rate
+        _MONEYDJ_RATE_MIN_SEEN = rate
+        _MONEYDJ_RATE_RUN_START = rate
+        _MONEYDJ_RATE_TOKENS = 0.0
+        _MONEYDJ_RATE_UPDATED = time.monotonic()
+        _MONEYDJ_DAILY_PROBE_ACTIVE = True
+    print(f"【MoneyDJ 正式抓取】採用 {rate:.2f} req/s；範圍與完整性檢查沿用原流程。", flush=True)
+    return True
+
+
 def main():
     """
     對外進入點：不論正常結束、提前 return 或例外，都保證印出分段耗時。
@@ -30638,6 +30833,17 @@ def _main_impl():
                 return EXIT_CODE_ABORTED
 
         print(f"  ✅ 本次實際目標交易日：{target_date}")
+
+        auto_speed_test = os.getenv("MONEYDJ_AUTO_SPEED_TEST", "1").strip().lower()
+        if WORKFLOW_MODE == "daily" and MONEYDJ_RATE_LIMIT_ENABLED and auto_speed_test not in (
+            "0", "false", "no"
+        ):
+            with stage_timer("MoneyDJ API4 自動測速"):
+                speed_ready = _moneydj_apply_daily_probe(warrants, target_date, history_cache_df)
+            if not speed_ready:
+                if _MONEYDJ_CIRCUIT_OPEN:
+                    return moneydj_report_partial_progress(target_date)
+                return EXIT_CODE_ABORTED
         _PRICE_PLAN_MAX_PUBLISHED_DATE = target_date
         print(
             f"  ✅ 價格批次最晚已發布基準日："
