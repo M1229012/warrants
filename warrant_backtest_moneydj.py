@@ -799,6 +799,11 @@ _MONEYDJ_HOLD_ON_COUNT = 0
 
 # ── 全域速率限制狀態（token bucket，所有執行緒共用）──────────────
 _MONEYDJ_DAILY_PROBE_ACTIVE = False
+_MONEYDJ_DAILY_RATE_SUCCESSES = 0
+_MONEYDJ_DAILY_RATE_SINCE = 0.0
+_MONEYDJ_DAILY_RATE_MAX = 1.25
+_MONEYDJ_DAILY_RATE_MIN_SUCCESSES = 100
+_MONEYDJ_DAILY_RATE_MIN_SECONDS = 120.0
 _MONEYDJ_RATE_LOCK = threading.Lock()
 _MONEYDJ_RATE_PER_SECOND = MONEYDJ_RATE_START_PER_SECOND
 _MONEYDJ_RATE_TOKENS = MONEYDJ_RATE_START_PER_SECOND
@@ -1121,8 +1126,8 @@ def _moneydj_rate_limit_wait():
             # 至少保留 1 個 token 的容量，否則速率低於 1 req/s 時會永遠等不到。
             capacity = 1.0 if _MONEYDJ_DAILY_PROBE_ACTIVE else max(rate, 1.0)
             _MONEYDJ_RATE_TOKENS = min(capacity, _MONEYDJ_RATE_TOKENS + elapsed * rate)
-            if _MONEYDJ_RATE_TOKENS >= 1.0:
-                _MONEYDJ_RATE_TOKENS -= 1.0
+            if _MONEYDJ_RATE_TOKENS >= 1.0 - 1e-9:
+                _MONEYDJ_RATE_TOKENS = max(0.0, _MONEYDJ_RATE_TOKENS - 1.0)
                 break
             need = (1.0 - _MONEYDJ_RATE_TOKENS) / rate
         nap = min(max(need, 0.005), 2.0)
@@ -27165,6 +27170,7 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
     """
     global _MONEYDJ_THROTTLE_UNTIL, _MONEYDJ_THROTTLE_LEVEL
     global _MONEYDJ_THROTTLE_HITS, _MONEYDJ_SUCCESS_STREAK
+    global _MONEYDJ_DAILY_RATE_SUCCESSES, _MONEYDJ_DAILY_RATE_SINCE
     global _MONEYDJ_THROTTLE_LAST_ESCALATE, _MONEYDJ_THROTTLE_DUPLICATES
     global _MONEYDJ_CONSECUTIVE_429, _MONEYDJ_CIRCUIT_OPEN
     global _MONEYDJ_RUN_429_EVENTS, _MONEYDJ_CIRCUIT_REASON
@@ -27175,6 +27181,9 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
     circuit_just_opened = False
     with _MONEYDJ_THROTTLE_LOCK:
         _MONEYDJ_SUCCESS_STREAK = 0
+        if _MONEYDJ_DAILY_PROBE_ACTIVE:
+            _MONEYDJ_DAILY_RATE_SUCCESSES = 0
+            _MONEYDJ_DAILY_RATE_SINCE = now
         _MONEYDJ_THROTTLE_HITS += 1
         now = time.monotonic()
 
@@ -27219,7 +27228,10 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
                 MONEYDJ_THROTTLE_MAX_COOLDOWN,
             )
         if retry_after:
-            cooldown = max(cooldown, min(float(retry_after), MONEYDJ_429_MAX_COOLDOWN))
+            retry_delay = float(retry_after)
+            if not _MONEYDJ_DAILY_PROBE_ACTIVE:
+                retry_delay = min(retry_delay, MONEYDJ_429_MAX_COOLDOWN)
+            cooldown = max(cooldown, retry_delay)
         # 只延後、不提前。重複回報也要重新蓋上冷卻，否則等級沒升、
         # 冷卻又已過期，執行緒會回到迴圈頂端立刻再撞一次，變成空轉。
         # 同一批醒來的執行緒相隔僅一兩秒，所以截止時間最多只會漂移那一兩秒。
@@ -27260,6 +27272,54 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
     return True
 
 
+def _moneydj_start_daily_rate_test():
+    global _MONEYDJ_DAILY_PROBE_ACTIVE, _MONEYDJ_DAILY_RATE_SINCE
+    global _MONEYDJ_RATE_PER_SECOND, _MONEYDJ_RATE_RUN_START, _MONEYDJ_RATE_MIN_SEEN
+    global _MONEYDJ_RATE_TOKENS, _MONEYDJ_RATE_UPDATED
+
+    with _MONEYDJ_RATE_LOCK:
+        _MONEYDJ_RATE_PER_SECOND = min(_MONEYDJ_RATE_PER_SECOND, 0.60)
+        _MONEYDJ_RATE_RUN_START = _MONEYDJ_RATE_PER_SECOND
+        _MONEYDJ_RATE_MIN_SEEN = min(_MONEYDJ_RATE_MIN_SEEN, _MONEYDJ_RATE_PER_SECOND)
+        _MONEYDJ_RATE_TOKENS = 0.0
+        _MONEYDJ_RATE_UPDATED = time.monotonic()
+        _MONEYDJ_DAILY_RATE_SINCE = _MONEYDJ_RATE_UPDATED
+        _MONEYDJ_DAILY_PROBE_ACTIVE = True
+    print(
+        f"【MoneyDJ 正式抓取】從 {_MONEYDJ_RATE_PER_SECOND:.2f} req/s 起跑，"
+        "以正式 API4 結果測速（進度計入原有斷點）。",
+        flush=True,
+    )
+
+
+def _moneydj_adjust_daily_rate(api):
+    global _MONEYDJ_DAILY_RATE_SUCCESSES, _MONEYDJ_DAILY_RATE_SINCE
+    global _MONEYDJ_RATE_PER_SECOND
+
+    if not _MONEYDJ_DAILY_PROBE_ACTIVE or api != "API4":
+        return
+    with _MONEYDJ_THROTTLE_LOCK:
+        now = time.monotonic()
+        if _MONEYDJ_RUN_429_EVENTS or _MONEYDJ_CIRCUIT_OPEN or now < _MONEYDJ_THROTTLE_UNTIL:
+            return
+        _MONEYDJ_DAILY_RATE_SUCCESSES += 1
+        if (
+            _MONEYDJ_DAILY_RATE_SUCCESSES < _MONEYDJ_DAILY_RATE_MIN_SUCCESSES
+            or now - _MONEYDJ_DAILY_RATE_SINCE < _MONEYDJ_DAILY_RATE_MIN_SECONDS
+        ):
+            return
+        with _MONEYDJ_RATE_LOCK:
+            previous = _MONEYDJ_RATE_PER_SECOND
+            ceiling = min(MONEYDJ_RATE_MAX_PER_SECOND, _MONEYDJ_DAILY_RATE_MAX)
+            if previous >= ceiling:
+                return
+            current = min(previous * 1.15, ceiling)
+            _MONEYDJ_RATE_PER_SECOND = current
+        _MONEYDJ_DAILY_RATE_SUCCESSES = 0
+        _MONEYDJ_DAILY_RATE_SINCE = now
+    print(f"【MoneyDJ 正式測速】穩定抓取後調速：{previous:.2f} → {current:.2f} req/s", flush=True)
+
+
 def _moneydj_note_success(api, elapsed):
     """成功也要看耗時：健康 0.34 秒 vs 節流 65.7 秒，慢回應是最早的預警。"""
     global _MONEYDJ_THROTTLE_LEVEL, _MONEYDJ_SUCCESS_STREAK, _MONEYDJ_CONSECUTIVE_429
@@ -27280,6 +27340,7 @@ def _moneydj_note_success(api, elapsed):
         _moneydj_trigger_throttle(api, "slow_success", None, elapsed)
         return
 
+    _moneydj_adjust_daily_rate(api)
     if not MONEYDJ_THROTTLE_DETECT_ENABLED:
         return
 
@@ -27302,7 +27363,8 @@ def _moneydj_note_success(api, elapsed):
             flush=True,
         )
         # 冷卻降級的同時也把速率調回來一點，否則會永遠卡在最低速。
-        _moneydj_rate_recover()
+        if not _MONEYDJ_DAILY_PROBE_ACTIVE:
+            _moneydj_rate_recover()
 
 
 def _moneydj_note_failure(api, kind, status, elapsed, url, response, exc, attempt):
@@ -27393,11 +27455,20 @@ def _moneydj_request_rows(api, url, required_fields):
         if _MONEYDJ_CIRCUIT_OPEN:
             return [], False
         attempt += 1
-        _moneydj_wait_if_throttled()
-        if _MONEYDJ_CIRCUIT_OPEN:
-            return [], False
+        while True:
+            _moneydj_wait_if_throttled()
+            if _MONEYDJ_CIRCUIT_OPEN:
+                return [], False
+            _moneydj_rate_limit_wait()
+            if not _MONEYDJ_DAILY_PROBE_ACTIVE:
+                break
+            _moneydj_check_run_budget()
+            with _MONEYDJ_THROTTLE_LOCK:
+                if _MONEYDJ_CIRCUIT_OPEN:
+                    return [], False
+                if time.monotonic() >= _MONEYDJ_THROTTLE_UNTIL:
+                    break
         count_event(f"MoneyDJ {api} HTTP 請求")
-        _moneydj_rate_limit_wait()
 
         response = None
         started = time.perf_counter()
@@ -30440,154 +30511,6 @@ def moneydj_report_partial_progress(target_date):
     return EXIT_CODE_PARTIAL
 
 
-def _moneydj_probe_daily_rate(target_date, codes):
-    """Test a bounded sample and return the highest verified rate and any cooldown."""
-    ceiling = min(MONEYDJ_RATE_MAX_PER_SECOND, 2.0)
-    rates = sorted({min(rate, ceiling) for rate in (0.36, 0.60, 1.00, 1.50, 2.00)})
-    previous_start = None
-    verified_rate = None
-    cooldown = 0.0
-    print(f"【MoneyDJ API4 測速】{target_date}｜每階 {len(codes)} 檔｜最多 {len(codes) * len(rates)} 次請求", flush=True)
-
-    # A fresh Session reuses connections and has no automatic HTTP retries.
-    with requests.Session() as session:
-        for rate in rates:
-            statuses = Counter()
-            latencies = []
-            valid = 0
-            with_rows = 0
-            consecutive_errors = 0
-            stage_start = None
-            stop_reason = ""
-            for code in codes:
-                _moneydj_check_run_budget()
-                if _MONEYDJ_CIRCUIT_OPEN:
-                    return None, 0.0
-                if previous_start is not None:
-                    time.sleep(max(0.0, previous_start + 1 / rate - time.monotonic()))
-                previous_start = time.monotonic()
-                if stage_start is None:
-                    stage_start = previous_start
-                url = MONEYDJ_API4_URL.format(code=code, start=target_date, end=target_date)
-                accepted = False
-                try:
-                    response = session.get(
-                        url, headers=MONEYDJ_HEADERS, timeout=(5, 10), allow_redirects=False
-                    )
-                    status = response.status_code
-                    statuses[status] += 1
-                    label = f"HTTP {status}"
-                    if status in (403, 429, 503):
-                        retry_after = response.headers.get("Retry-After", "").strip() or "未提供"
-                        stop_reason = f"HTTP {status}｜Retry-After={retry_after}"
-                        cooldown = max(
-                            MONEYDJ_429_BASE_COOLDOWN,
-                            _moneydj_retry_after_seconds(response) or 0.0,
-                        )
-                        if status == 403:
-                            verified_rate = None
-                    elif status == 200:
-                        not_data, _ = _moneydj_response_is_not_data(response)
-                        if not_data:
-                            stop_reason = "HTTP 200 回傳非資料頁"
-                            label += " 非資料頁"
-                            cooldown = MONEYDJ_429_BASE_COOLDOWN
-                        else:
-                            try:
-                                rows = _moneydj_json_rows(
-                                    response.content, required_fields=("V1", "V2"), source_name="API4"
-                                )
-                            except (ValueError, MoneyDJThrottledError):
-                                label += " 格式異常"
-                            else:
-                                valid += 1
-                                with_rows += bool(rows)
-                                label += f" 有效資料列 {len(rows)}"
-                                accepted = True
-                except requests.RequestException as exc:
-                    statuses["連線錯誤"] += 1
-                    label = type(exc).__name__
-
-                elapsed = time.monotonic() - previous_start
-                latencies.append(elapsed)
-                print(f"  設定 {rate:.2f} req/s｜{code}｜{label}｜{elapsed:.2f} 秒", flush=True)
-                consecutive_errors = 0 if accepted else consecutive_errors + 1
-                if stop_reason:
-                    break
-                if consecutive_errors >= 2:
-                    stop_reason = "連續兩筆回應異常"
-                    break
-
-            duration = max(time.monotonic() - stage_start, len(latencies) / rate)
-            launch_rate = (
-                (len(latencies) - 1) / max(previous_start - stage_start, 0.001)
-                if len(latencies) > 1 else 0.0
-            )
-            counts = ", ".join(f"{status}×{count}" for status, count in statuses.items())
-            print(
-                f"【測速摘要】設定 {rate:.2f} req/s｜完成 {valid}/{len(latencies)}"
-                f"｜有資料 {with_rows}｜實際送出 {launch_rate:.2f} req/s"
-                f"｜有效速度 {valid / duration:.2f} 筆/秒"
-                f"｜平均每筆 {sum(latencies) / len(latencies):.2f} 秒｜{counts}",
-                flush=True,
-            )
-            if stop_reason or valid < len(codes) - 1 or not with_rows or launch_rate < rate * 0.85:
-                reason = stop_reason or "有效樣本不足、樣本無資料或達不到設定速率"
-                print(f"【測速停止升速】{reason}。", flush=True)
-                break
-            verified_rate = rate
-
-    return verified_rate, cooldown
-
-
-def _moneydj_apply_daily_probe(warrants, target_date, history_df):
-    global MONEYDJ_RATE_MIN_PER_SECOND, MONEYDJ_RATE_MAX_PER_SECOND
-    global _MONEYDJ_RATE_PER_SECOND, _MONEYDJ_RATE_RUN_START, _MONEYDJ_RATE_MIN_SEEN
-    global _MONEYDJ_RATE_TOKENS, _MONEYDJ_RATE_UPDATED
-    global _MONEYDJ_DAILY_PROBE_ACTIVE
-
-    codes = _moneydj_wait_probe_codes(warrants, target_date, history_df=history_df)[:8]
-    if len(codes) < 4:
-        print("【MoneyDJ 測速】有效樣本不足，沿用目前速率與原有抓取流程。", flush=True)
-        return True
-
-    _moneydj_wait_if_throttled()
-    if _MONEYDJ_CIRCUIT_OPEN:
-        return False
-    rate, cooldown = _moneydj_probe_daily_rate(target_date, codes)
-    if rate is None:
-        print("【MoneyDJ 測速】沒有通過測試的速度，本輪暫停正式抓取。", flush=True)
-        return False
-
-    # Honor the full server cooldown or stop when it exceeds this run's budget.
-    deadline = time.monotonic() + cooldown
-    if cooldown and cooldown > MONEYDJ_429_MAX_COOLDOWN:
-        print(f"【MoneyDJ 測速】冷卻需 {cooldown:.0f} 秒，超過本輪允許的等待。", flush=True)
-        return False
-    if cooldown:
-        print(f"【MoneyDJ 測速】冷卻 {cooldown:.0f} 秒後，以 {rate:.2f} req/s 接續。", flush=True)
-    while True:
-        _moneydj_check_run_budget()
-        if _MONEYDJ_CIRCUIT_OPEN:
-            return False
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(remaining, 2.0))
-
-    with _MONEYDJ_RATE_LOCK:
-        MONEYDJ_RATE_MIN_PER_SECOND = min(MONEYDJ_RATE_MIN_PER_SECOND, rate)
-        MONEYDJ_RATE_MAX_PER_SECOND = rate
-        _MONEYDJ_RATE_PER_SECOND = rate
-        _MONEYDJ_RATE_MIN_SEEN = rate
-        _MONEYDJ_RATE_RUN_START = rate
-        _MONEYDJ_RATE_TOKENS = 0.0
-        _MONEYDJ_RATE_UPDATED = time.monotonic()
-        _MONEYDJ_DAILY_PROBE_ACTIVE = True
-    print(f"【MoneyDJ 正式抓取】採用 {rate:.2f} req/s；範圍與完整性檢查沿用原流程。", flush=True)
-    return True
-
-
 def main():
     """
     對外進入點：不論正常結束、提前 return 或例外，都保證印出分段耗時。
@@ -30833,17 +30756,11 @@ def _main_impl():
                 return EXIT_CODE_ABORTED
 
         print(f"  ✅ 本次實際目標交易日：{target_date}")
-
         auto_speed_test = os.getenv("MONEYDJ_AUTO_SPEED_TEST", "1").strip().lower()
         if WORKFLOW_MODE == "daily" and MONEYDJ_RATE_LIMIT_ENABLED and auto_speed_test not in (
             "0", "false", "no"
         ):
-            with stage_timer("MoneyDJ API4 自動測速"):
-                speed_ready = _moneydj_apply_daily_probe(warrants, target_date, history_cache_df)
-            if not speed_ready:
-                if _MONEYDJ_CIRCUIT_OPEN:
-                    return moneydj_report_partial_progress(target_date)
-                return EXIT_CODE_ABORTED
+            _moneydj_start_daily_rate_test()
         _PRICE_PLAN_MAX_PUBLISHED_DATE = target_date
         print(
             f"  ✅ 價格批次最晚已發布基準日："
