@@ -91,12 +91,10 @@ jobs:
       MONEYDJ_DISCOVERY_ROTATION_SLICES: "5"
       MONEYDJ_DISCOVERY_ABORT_AFTER_FAILURES: "60"
 
-      # 【2026/12/03 改回 0】MoneyDJ 改成依 IP 限流，API4／API5／API6 都算在同一個額度。
-      # 改回原本寫死網址的 API5（先查 5 列），與以前長期穩定的路徑一致。
-      # 注意：API5 查不到目標日會擴大到 50／200 列重查，所以請搭配「完整預篩」
-      # （手動執行時不要勾 today_first），候選只剩今天真的有成交的組合，幾乎都一次命中。
-      MONEYDJ_DAILY_USE_API6: "0"
-      MONEYDJ_DYNAMIC_HASH_ENABLED: "0"
+      # daily 目標日改用 API6「by 區間」精準查詢（d=e=目標日），
+      # 一次命中，不必再用 5→50→200 筆逐步擴大回查。
+      MONEYDJ_DAILY_USE_API6: "1"
+      MONEYDJ_DYNAMIC_HASH_ENABLED: "1"
 
       # ============================================================
       # MoneyDJ 併發與限流
@@ -106,14 +104,9 @@ jobs:
       #   25 req/s → 約 4,000 筆就被擋，之後全程卡在冷卻
       # 門檻落在 15~25 之間。15 是已知安全值，MAX 也鎖在 15，
       # 不讓自動回升把速率推回危險區。
-      # 【2026/12/03 更新】MoneyDJ 改成依 IP 限流（Access denied (too many requests)），
-      # 5 req/s、2 req/s 都會被擋。改成「限額內分段執行」：
-      #   起始 1 req/s，之後每輪結束由程式自動學習（記在 warrant_cache/moneydj_rate_state.json）：
-      #   有 429 → 下次 = 被擋速率 × 0.6；沒 429 且成功 1,000 次以上 → 下次 × 1.2 往上試探。
-      # 速率很低，併發不需要多。
       # ============================================================
-      MONEYDJ_PRESCAN_WORKERS: "4"
-      MONEYDJ_HISTORY_WORKERS: "4"
+      MONEYDJ_PRESCAN_WORKERS: "20"
+      MONEYDJ_HISTORY_WORKERS: "20"
       MONEYDJ_RECENT_SCAN_DAYS: "50"
       MONEYDJ_API5_HISTORY_LIMIT: "200"
       MONEYDJ_MAX_RETRIES: "3"
@@ -121,9 +114,9 @@ jobs:
 
       # 全域速率限制：被擋就自動減半，連續成功再緩慢回升。
       MONEYDJ_RATE_LIMIT_ENABLED: "1"
-      MONEYDJ_RATE_START_PER_SECOND: "1"
-      MONEYDJ_RATE_MIN_PER_SECOND: "0.3"
-      MONEYDJ_RATE_MAX_PER_SECOND: "5"
+      MONEYDJ_RATE_START_PER_SECOND: "15"
+      MONEYDJ_RATE_MIN_PER_SECOND: "5"
+      MONEYDJ_RATE_MAX_PER_SECOND: "15"
 
       # 限流偵測：
       #   HTTP 200 但 Content-Type 不是 json → 限流頁（57B 請稍候／22KB HTML）
@@ -135,34 +128,6 @@ jobs:
       MONEYDJ_THROTTLE_MAX_COOLDOWN: "45"
       MONEYDJ_HOLD_ON_EXTRA_ATTEMPTS: "6"
       MONEYDJ_FAILURE_SAMPLE_PRINTS: "3"
-
-      # HTTP 429 專用：長冷卻 120→240 秒（有 Retry-After 就照它），
-      # 本輪累計 3 次 429 就熔斷停手，進度存斷點，下次執行接續。
-      MONEYDJ_429_BASE_COOLDOWN: "120"
-      MONEYDJ_429_MAX_COOLDOWN: "900"
-      MONEYDJ_CIRCUIT_ABORT_AFTER: "3"
-
-      # ============================================================
-      # 限額內分段執行
-      # ------------------------------------------------------------
-      # 每輪最多跑 270 分鐘的 MoneyDJ 請求（job 上限 360 分鐘，留時間給後面的報表與 Sheet）。
-      # 時間到或被熔斷 → 退出碼 3＝分段未完成：進度存在 warrant_cache 斷點，
-      # 歷史快取與 Google Sheet 不動，下一次執行自動接續；湊齊目標日才寫入。
-      # ============================================================
-      MONEYDJ_RUN_BUDGET_MINUTES: "270"
-      # 0＝本輪不沿用上次學到的速率，直接用上面的 MONEYDJ_RATE_START_PER_SECOND 試跑；
-      #    確認速率後改回 "1" 讓程式繼續自動學習。
-      MONEYDJ_RATE_STATE_ENABLED: "1"
-      # MoneyDJ 進度每幾筆印一行（含實際速度、429 次數、預估剩餘時間）。
-      MONEYDJ_PROGRESS_EVERY: "100"
-      MONEYDJ_RATE_AFTER_429_FACTOR: "0.6"
-      MONEYDJ_RATE_PROBE_UP_FACTOR: "1.2"
-      MONEYDJ_RATE_PROBE_MIN_SUCCESSES: "1000"
-      MONEYDJ_PRESCAN_CHECKPOINT_EVERY: "200"
-      MONEYDJ_PRESCAN_CHECKPOINT_MAX_AGE_HOURS: "36"
-      MONEYDJ_API5_CHECKPOINT_ENABLED: "1"
-      MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY: "200"
-      MONEYDJ_API5_CHECKPOINT_KEEP_DAYS: "3"
 
       # API5 前置探測：跑大量請求前先確認對方活著，掛了 30 秒內收手。
       MONEYDJ_API5_PREFLIGHT_ENABLED: "1"
@@ -451,19 +416,7 @@ jobs:
 
           echo "執行程式：$SCRIPT_PATH"
           echo "驗證版本：$EXPECTED_BUILD_ID"
-
-          # 退出碼 3＝限額內分段執行的其中一段：進度已存斷點，不是錯誤。
-          set +e
-          # -u：輸出不緩衝，log 才會即時出現在網頁／手機上。
-          python -u "$SCRIPT_PATH"
-          rc=$?
-          set -e
-          if [[ $rc -eq 3 ]]; then
-            echo "MONEYDJ_PARTIAL=1" >> "$GITHUB_ENV"
-            echo "::notice::MoneyDJ 限額內分段執行：本次只完成部分抓取，進度已存檔，下次執行會接續。"
-            exit 0
-          fi
-          exit $rc
+          python "$SCRIPT_PATH"
 
       - name: Save MoneyDJ local cache
         if: always()
@@ -540,7 +493,6 @@ jobs:
           && github.event.inputs.run_plan == '每日自動流程'
           && github.event.inputs.chain_repair == 'true'
           && github.event.inputs.target_date == ''
-          && env.MONEYDJ_PARTIAL != '1'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: bash
