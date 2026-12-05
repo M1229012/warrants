@@ -150,11 +150,17 @@ jobs:
       # 歷史快取與 Google Sheet 不動，下一次執行自動接續；湊齊目標日才寫入。
       # ============================================================
       MONEYDJ_RUN_BUDGET_MINUTES: "270"
-      # 0＝本輪不沿用上次學到的速率，直接用上面的 MONEYDJ_RATE_START_PER_SECOND 試跑；
-      #    確認速率後改回 "1" 讓程式繼續自動學習。
+      # 1＝沿用上一輪學到的速率並自動調整（1 req/s 已實測會被擋，維持自動學習）。
+      #    設 0 才會改用上面的 MONEYDJ_RATE_START_PER_SECOND 硬試。
       MONEYDJ_RATE_STATE_ENABLED: "1"
       # MoneyDJ 進度每幾筆印一行（含實際速度、429 次數、預估剩餘時間）。
       MONEYDJ_PROGRESS_EVERY: "100"
+      # API4 成交金額門檻（元）：目標日成交金額低於此值的權證不掃，0＝關閉。
+      # 12/03 實測 5 萬：要掃的權證少 53%，仍涵蓋 94% 成交金額；A 類事件不受影響。
+      MONEYDJ_PRESCAN_MIN_TURNOVER: "50000"
+      # 正式測速：跑順了自動加速（每 100 筆成功且滿 2 分鐘 ×1.15），這裡是上限。
+      # 12/05 實測 0.69 會被 429，0.30 可連跑數小時。設 MONEYDJ_AUTO_SPEED_TEST: "0" 可關閉測速。
+      MONEYDJ_DAILY_RATE_MAX: "0.5"
       MONEYDJ_RATE_AFTER_429_FACTOR: "0.6"
       MONEYDJ_RATE_PROBE_UP_FACTOR: "1.2"
       MONEYDJ_RATE_PROBE_MIN_SUCCESSES: "1000"
