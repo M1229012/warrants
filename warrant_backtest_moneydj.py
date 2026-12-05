@@ -41,7 +41,9 @@ import threading
 from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from contextlib import contextmanager
 from functools import lru_cache
 from io import StringIO
@@ -167,10 +169,7 @@ def print_stage_profile(total_seconds=None):
 DEFAULT_OUTPUT_DIR = "output" if os.getenv("GITHUB_ACTIONS", "").strip().lower() == "true" else r"C:\Users\chen1_ukw0m7r\Downloads"
 OUTPUT_DIR = os.getenv("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
 AMOUNT_THRESH = 1_000_000
-PROGRAM_BUILD_ID = "OFFICIAL-TWSE-TPEX-GSHEET-MTM60-DELISTED-REPAIR-SHAPEDETECT-20260903-R18-AUDIT8"
-# workflow 的版本驗證是 `grep -F`（純字串搜尋），保留下面這行舊 ID，
-# 讓還沒更新 EXPECTED_BUILD_ID 的 workflow 也能通過驗證後執行本版。
-# 相容舊版本驗證字串：HYBRID-FINMIND-GSHEET-MTM60-DELISTED-REPAIR-SHAPEDETECT-20260802-R17
+PROGRAM_BUILD_ID = "WARRANT-BACKTEST-FINMIND-SPONSOR-MONEYDJ-20261205"
 
 # 權證／標的身分配對防錯：
 # 1. 標的名稱永遠以官方全市場日行情／ISIN 建立的「股號→股名」主檔為準。
@@ -464,18 +463,17 @@ MONEYDJ_THROTTLE_BODY_MAX_BYTES = max(
 MONEYDJ_RATE_LIMIT_ENABLED = os.getenv(
     "MONEYDJ_RATE_LIMIT_ENABLED", "1"
 ).strip().lower() not in ("0", "false", "no")
-# 起始速率。實測 60 併發約在 28,000 筆後開始被擋，換算約 40~60 req/s，
-# 因此預設從 25 req/s 出發，被擋就自動減半。
-MONEYDJ_RATE_START_PER_SECOND = max(
-    float(os.getenv("MONEYDJ_RATE_START_PER_SECOND", "5")),
-    0.5,
-)
-MONEYDJ_RATE_MIN_PER_SECOND = max(
-    float(os.getenv("MONEYDJ_RATE_MIN_PER_SECOND", "2")),
-    0.2,
-)
+# 連線探測、分點代號查詢及正式掃描共用此速率；以附件實測可長時間運作的 0.30 req/s 為預設。
 MONEYDJ_RATE_MAX_PER_SECOND = max(
-    float(os.getenv("MONEYDJ_RATE_MAX_PER_SECOND", "8")),
+    float(os.getenv("MONEYDJ_RATE_MAX_PER_SECOND", "0.30")),
+    0.05,
+)
+MONEYDJ_RATE_START_PER_SECOND = min(
+    max(float(os.getenv("MONEYDJ_RATE_START_PER_SECOND", "0.30")), 0.05),
+    MONEYDJ_RATE_MAX_PER_SECOND,
+)
+MONEYDJ_RATE_MIN_PER_SECOND = min(
+    max(float(os.getenv("MONEYDJ_RATE_MIN_PER_SECOND", "0.10")), 0.05),
     MONEYDJ_RATE_START_PER_SECOND,
 )
 # 被擋一次就把速率乘上這個係數（減半）。
@@ -517,7 +515,7 @@ MONEYDJ_PRESCAN_RECOVERY_PAUSE_SECONDS = max(
 )
 # 復原輪跑完仍有失敗時：1=整批放棄不寫入（最保守）；0=照樣寫入但列出失敗代號。
 MONEYDJ_PRESCAN_STRICT = os.getenv(
-    "MONEYDJ_PRESCAN_STRICT", "0"
+    "MONEYDJ_PRESCAN_STRICT", "1"
 ).strip().lower() in ("1", "true", "yes")
 # 逾時改由環境變數控制；舊版寫死 (5, 20)，高併發時是預篩失敗的主要來源。
 MONEYDJ_REQUEST_TIMEOUT_CONNECT = max(
@@ -590,7 +588,7 @@ MONEYDJ_API5_CHECKPOINT_ENABLED = os.getenv(
 ).strip().lower() not in ("0", "false", "no")
 # 每抓到這麼多組就落一次盤，避免中途被砍掉全部白做。
 MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY = max(
-    int(os.getenv("MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY", "2000")),
+    int(os.getenv("MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY", "100")),
     100,
 )
 MONEYDJ_API5_CHECKPOINT_KEEP_DAYS = max(
@@ -801,9 +799,11 @@ _MONEYDJ_HOLD_ON_COUNT = 0
 _MONEYDJ_DAILY_PROBE_ACTIVE = False
 _MONEYDJ_DAILY_RATE_SUCCESSES = 0
 _MONEYDJ_DAILY_RATE_SINCE = 0.0
-# 正式測速的加速上限：2026/12/05 實測 0.69 req/s 數分鐘內就收到 429，
-# 0.30 可連跑數小時，因此上限壓在 0.50；可用環境變數調整。
-_MONEYDJ_DAILY_RATE_MAX = max(float(os.getenv("MONEYDJ_DAILY_RATE_MAX", "0.5") or 0.5), 0.05)
+# daily 可以另外設定更低的上限，仍受共用速率上限約束。
+_MONEYDJ_DAILY_RATE_MAX = min(
+    max(float(os.getenv("MONEYDJ_DAILY_RATE_MAX") or MONEYDJ_RATE_MAX_PER_SECOND), 0.05),
+    MONEYDJ_RATE_MAX_PER_SECOND,
+)
 _MONEYDJ_DAILY_RATE_MIN_SUCCESSES = 100
 _MONEYDJ_DAILY_RATE_MIN_SECONDS = 120.0
 _MONEYDJ_RATE_LOCK = threading.Lock()
@@ -1152,14 +1152,14 @@ def _moneydj_rate_backoff(reason=""):
     with _MONEYDJ_RATE_LOCK:
         previous = _MONEYDJ_RATE_PER_SECOND
         _MONEYDJ_RATE_PER_SECOND = max(
-            _MONEYDJ_RATE_PER_SECOND * MONEYDJ_RATE_BACKOFF_FACTOR,
-            MONEYDJ_RATE_MIN_PER_SECOND,
+            previous * MONEYDJ_RATE_BACKOFF_FACTOR,
+            min(MONEYDJ_RATE_MIN_PER_SECOND, previous),
         )
         _MONEYDJ_RATE_MIN_SEEN = min(_MONEYDJ_RATE_MIN_SEEN, _MONEYDJ_RATE_PER_SECOND)
         current = _MONEYDJ_RATE_PER_SECOND
     if current < previous:
         print(
-            f"  🐌 MoneyDJ 全域降速：{previous:.1f} → {current:.1f} req/s"
+            f"  🐌 MoneyDJ 全域降速：{previous:.2f} → {current:.2f} req/s"
             + (f"｜{reason}" if reason else ""),
             flush=True,
         )
@@ -1183,7 +1183,7 @@ def _moneydj_rate_recover():
         )
         current = _MONEYDJ_RATE_PER_SECOND
     print(
-        f"  🚀 MoneyDJ 速率回升：{previous:.1f} → {current:.1f} req/s",
+        f"  🚀 MoneyDJ 速率回升：{previous:.2f} → {current:.2f} req/s",
         flush=True,
     )
 
@@ -2802,6 +2802,7 @@ _MARKET_CLOSE_PRICE_CACHE = {}
 _MARKET_CLOSE_SEEN_CODE_CACHE = {}
 # 同一份全市場日行情回應順便存下的「代號→成交金額（元）」，供 API4 成交金額門檻使用。
 _MARKET_CLOSE_MONEY_CACHE = {}
+_MARKET_CLOSE_ZERO_TRADE_CACHE = {}
 # 同一份全市場日行情回應順便存下的「代號→名稱」，供股票主檔使用。
 _MARKET_CLOSE_NAME_CACHE = {}
 _MARKET_CLOSE_DAY_LOCKS = {}
@@ -2934,6 +2935,9 @@ def _market_header_index(headers, kind):
             "tradingmoney", "trading_money",
         }
         contains = ("成交金額",)
+    elif kind == "volume":
+        exact = {"成交股數", "成交股數(股)", "成交股數（股）"}
+        contains = ()
     else:
         exact = {
             "收盤價", "收盤", "收市價", "成交價", "close", "closingprice",
@@ -3290,32 +3294,56 @@ def _extract_market_close_prices_from_payload(
     return prices, seen_codes
 
 
-def _extract_market_turnover_from_payload(payload, expected_date=None, source_name=""):
-    """從 TWSE／TPEx 全市場日行情擷取「代號→成交金額（元）」；日期不符回空。"""
+def _extract_market_activity_from_payload(payload, expected_date, source_name):
+    """擷取成交金額，以及確認報表日期且成交股數與金額均為零的代號。"""
     if not _market_payload_date_matches_request(
         payload,
         expected_date,
         source_name=source_name,
     ):
-        return {}
+        return {}, set()
 
     money = {}
+    zero_codes = set()
+    other_codes = set()
+    has_explicit_date = _market_payload_reported_dates(payload) == {expected_date}
     visited = set()
+    zero_pattern = re.compile(r"0+(?:\.0+)?")
 
     def add_table(headers, rows):
         if not isinstance(headers, list) or not isinstance(rows, list):
             return
         code_idx = _market_header_index(headers, "code")
         money_idx = _market_header_index(headers, "money")
-        if code_idx is None or money_idx is None:
+        volume_idx = _market_header_index(headers, "volume")
+        if code_idx is None or (money_idx is None and volume_idx is None):
             return
         for row in rows:
-            if not isinstance(row, (list, tuple)) or max(code_idx, money_idx) >= len(row):
+            if not isinstance(row, (list, tuple)) or code_idx >= len(row):
                 continue
-            code = normalize_price_code(_clean_market_cell_text(row[code_idx]))
-            value = safe_price_float(_clean_market_cell_text(row[money_idx]))
-            if code:
-                money[code] = float(value) if value is not None else 0.0
+            raw_code = _clean_market_cell_text(row[code_idx])
+            code = normalize_price_code(raw_code)
+            if not code:
+                continue
+            amount = (
+                str(row[money_idx]).strip()
+                if money_idx is not None and money_idx < len(row) else ""
+            )
+            volume = (
+                str(row[volume_idx]).strip()
+                if volume_idx is not None and volume_idx < len(row) else ""
+            )
+            value = safe_price_float(amount)
+            if value is not None:
+                money[code] = max(value, money.get(code, 0.0))
+            if (
+                raw_code.upper() == code
+                and zero_pattern.fullmatch(amount)
+                and zero_pattern.fullmatch(volume)
+            ):
+                zero_codes.add(code)
+            else:
+                other_codes.add(code)
 
     def visit(obj):
         if isinstance(obj, (dict, list)):
@@ -3325,15 +3353,10 @@ def _extract_market_turnover_from_payload(payload, expected_date=None, source_na
         if isinstance(obj, dict):
             if isinstance(obj.get("fields"), list) and isinstance(obj.get("aaData"), list):
                 add_table(obj.get("fields"), obj.get("aaData"))
-            elif isinstance(obj.get("aaData"), list):
-                # TPEx dailyQuotes 無 fields 的舊格式：0=代號、9=成交金額。
-                for row in obj.get("aaData", []):
-                    if not isinstance(row, (list, tuple)) or len(row) <= 9:
-                        continue
-                    code = normalize_price_code(_clean_market_cell_text(row[0]))
-                    value = safe_price_float(_clean_market_cell_text(row[9]))
-                    if code:
-                        money[code] = float(value) if value is not None else 0.0
+            elif isinstance(obj.get("aaData"), list) and source_name == "TPEx":
+                # 舊格式沒有欄名，只沿用既有成交金額位置；沒有欄名的列不能證明零成交。
+                headers = ["代號"] + [""] * 8 + ["成交金額"]
+                add_table(headers, obj["aaData"])
             for key, headers in obj.items():
                 match = re.fullmatch(r"fields(\d*)", str(key or ""), flags=re.IGNORECASE)
                 if match and isinstance(headers, list):
@@ -3347,7 +3370,7 @@ def _extract_market_turnover_from_payload(payload, expected_date=None, source_na
                     visit(value)
 
     visit(payload)
-    return money
+    return money, zero_codes - other_codes if has_explicit_date else set()
 
 
 def _market_close_day_lock(date_key):
@@ -3453,13 +3476,12 @@ def _fetch_market_close_snapshot_for_date(target_date):
                         expected_date=target_key,
                         source_name=market_name,
                     )
-                    # 同一份回應順便取「代號→成交金額」，供 API4 成交金額門檻使用。
-                    market_money = _extract_market_turnover_from_payload(
+                    market_money, market_zero_codes = _extract_market_activity_from_payload(
                         payload,
                         expected_date=target_key,
                         source_name=market_name,
                     )
-                    return market_name, market_prices, seen_codes, market_names, market_money
+                    return market_prices, seen_codes, market_names, market_money, market_zero_codes
                 except Exception as exc:
                     if attempt >= max_attempts or not is_retryable(exc):
                         raise
@@ -3490,6 +3512,8 @@ def _fetch_market_close_snapshot_for_date(target_date):
         all_seen_codes = set()
         all_names = {}
         all_money = {}
+        all_zero_codes = set()
+        all_other_codes = set()
         market_results = []
         successful_markets = 0
 
@@ -3498,11 +3522,13 @@ def _fetch_market_close_snapshot_for_date(target_date):
             for future in as_completed(futures):
                 market_name = futures[future]
                 try:
-                    market_name, market_prices, seen_codes, market_names, market_money = future.result()
+                    market_prices, seen_codes, market_names, market_money, market_zero_codes = future.result()
                     all_prices.update(market_prices)
                     all_seen_codes.update(seen_codes)
                     all_names.update(market_names)
                     all_money.update(market_money)
+                    all_zero_codes.update(market_zero_codes)
+                    all_other_codes.update(seen_codes - market_zero_codes)
                     market_results.append(
                         f"{market_name}:{len(market_prices):,}價/{len(seen_codes):,}檔"
                     )
@@ -3521,6 +3547,7 @@ def _fetch_market_close_snapshot_for_date(target_date):
                 _MARKET_CLOSE_PRICE_CACHE[target_key] = dict(all_prices)
                 _MARKET_CLOSE_SEEN_CODE_CACHE[target_key] = set(all_seen_codes)
                 _MARKET_CLOSE_MONEY_CACHE[target_key] = dict(all_money)
+                _MARKET_CLOSE_ZERO_TRADE_CACHE[target_key] = all_zero_codes - all_other_codes
         # 名稱主檔即使只有單一市場成功也先留著，總比整份股票主檔空掉好。
         if all_names:
             with _MARKET_CLOSE_PRICE_CACHE_LOCK:
@@ -13261,6 +13288,19 @@ def _reset_warrant_lookup_cache(warrants=None):
         _WARRANT_INTERVAL_INDEX = {}
 
 
+def _warrant_interval_at_date(index_record, target_day):
+    if not index_record:
+        return None
+    entries = index_record["entries"]
+    idx = bisect_right(index_record["starts"], target_day) - 1
+    while idx >= 0:
+        start_day, end_day, _rank, warrant = entries[idx]
+        if start_day <= target_day <= end_day:
+            return warrant
+        idx -= 1
+    return None
+
+
 def _warrant_lookup(warrants, date_value=None):
     """依交易日期選出當時有效的權證代號→標的對照，正確處理代號重用。"""
     global _WARRANT_LOOKUP_CACHE_WARRANTS_REF
@@ -13283,17 +13323,9 @@ def _warrant_lookup(warrants, date_value=None):
     if target_dt:
         target_day = target_dt.date()
         for code, index_record in interval_index.items():
-            starts = index_record["starts"]
-            entries = index_record["entries"]
-            idx = bisect_right(starts, target_day) - 1
-            # 先找上市日最晚且仍涵蓋 target 的區間；同上市日的穩定 rank
-            # 已在 entries 排序中決定。一般情況只檢查一筆。
-            while idx >= 0:
-                start_day, end_day, _rank, warrant = entries[idx]
-                if start_day <= target_day <= end_day:
-                    selected[code] = warrant
-                    break
-                idx -= 1
+            warrant = _warrant_interval_at_date(index_record, target_day)
+            if warrant is not None:
+                selected[code] = warrant
     else:
         for code, index_record in interval_index.items():
             records = [
@@ -28378,20 +28410,17 @@ def _save_prescan_failed_codes(failed_codes, target_date):
 # daily 單日預篩只掃「目標日官方行情有成交」的權證。
 # 當天沒成交的權證不可能有分點買賣：2026/09/24 實測抽 1,000 檔無成交權證，
 # MoneyDJ API4 當日分點列 0 檔（對照組 60 檔有成交者 60 檔都有）。
-# 全市場 4.2 萬檔權證中當日有成交約 1.9 萬檔，可省下約 2.3 萬次 API4（約 25 分鐘）；
-# 每日固定失敗的 669 檔（MoneyDJ 沒收錄的指數／商品型權證）也都屬於無成交，一併免掃。
 # 安全條件：
 #   1. 只用於 daily 單日掃描；repair 窗口掃描不受影響。
 #   2. 兩個市場的目標日官方行情都完整才啟用，否則照舊全掃。
-#   3. 只跳過「官方行情表有列出、但沒有收盤價」的權證；行情表沒列到的照掃。
-#   4. 每次從被跳過的權證隨機抽樣實查；只要有任何一檔在目標日有分點資料，
-#      當天立即退回全市場掃描，並印出警告。
+#   3. 只跳過「報表日期一致、成交股數與成交金額均明列為零」的權證。
+#   4. 可選擇用 MoneyDJ 再抽查零成交權證；抽中有分點資料時退回全市場掃描。
 # 設 MONEYDJ_PRESCAN_TRADED_ONLY=0 可回到全市場掃描。
 MONEYDJ_PRESCAN_TRADED_ONLY = os.getenv(
     "MONEYDJ_PRESCAN_TRADED_ONLY", "1"
 ).strip().lower() not in ("0", "false", "no")
 MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE = max(
-    int(os.getenv("MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE", "300")),
+    int(os.getenv("MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE", "0")),
     0,
 )
 
@@ -28403,7 +28432,7 @@ MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE = max(
 # 代價：B／C／D 加總與每日賣出明細會少掉門檻以下權證的小額交易。
 # 設 0 關閉（回到只排除無成交）。官方行情沒列到成交金額的權證一律照掃。
 MONEYDJ_PRESCAN_MIN_TURNOVER = max(
-    float(os.getenv("MONEYDJ_PRESCAN_MIN_TURNOVER", "50000") or 0),
+    float(os.getenv("MONEYDJ_PRESCAN_MIN_TURNOVER", "0") or 0),
     0.0,
 )
 
@@ -28436,9 +28465,12 @@ def _moneydj_apply_turnover_threshold(keep, target_key):
     return kept
 
 
-def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
+def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one, *, apply_turnover=True):
     """回傳實際要掃描的權證清單；條件不足或抽樣發現例外時回傳原清單。"""
     target_key = target_dt.strftime("%Y/%m/%d")
+    def filter_turnover(eligible):
+        return _moneydj_apply_turnover_threshold(eligible, target_key) if apply_turnover else eligible
+
     _fetch_market_close_snapshot_for_date(target_key)
     if not _market_close_snapshot_fully_cached(target_key):
         print(
@@ -28446,31 +28478,41 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
         )
         return scan_warrants
 
-    prices, seen_codes = _fetch_market_close_snapshot_for_date(target_key)
-    traded = {_normalize_warrant_code_for_identity(code) for code in prices}
-    listed = {_normalize_warrant_code_for_identity(code) for code in seen_codes}
+    with _MARKET_CLOSE_PRICE_CACHE_LOCK:
+        zero_codes = {
+            _normalize_warrant_code_for_identity(code)
+            for code in _MARKET_CLOSE_ZERO_TRADE_CACHE.get(target_key, ())
+        }
 
     keep, skipped = [], []
     for warrant in scan_warrants:
         code = _normalize_warrant_code_for_identity(warrant.get("代號", ""))
-        if code and code in listed and code not in traded:
+        if code and code in zero_codes:
             skipped.append(warrant)
         else:
             keep.append(warrant)
     if not skipped:
-        return _moneydj_apply_turnover_threshold(scan_warrants, target_key)
+        return filter_turnover(scan_warrants)
+
+    if not MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE:
+        print(
+            f"  ⚡ API4 成交預篩：{target_key} 官方行情確認零成交 {len(skipped):,} 檔免掃"
+            f"｜其餘 {len(keep):,} 檔照掃"
+        )
+        count_event("API4 成交預篩免掃權證", len(skipped))
+        return filter_turnover(keep)
 
     # 分段執行時，同一個目標日的抽查只需要通過一次，不必每輪重抽 300 檔。
     audit_marker = os.path.join(
-        CACHE_DIR, f"traded_only_audit_{target_key.replace('/', '')}.json"
+        CACHE_DIR, f"traded_only_audit_zero_{target_key.replace('/', '')}.json"
     )
     if USE_CACHE and os.path.exists(audit_marker):
         print(
             f"  ⚡ API4 成交預篩：{target_key} 先前已通過抽查自我驗證，沿用結果"
-            f"｜目標日有成交 {len(keep):,} 檔照掃｜無成交 {len(skipped):,} 檔免掃"
+            f"｜其餘 {len(keep):,} 檔照掃｜官方確認零成交 {len(skipped):,} 檔免掃"
         )
         count_event("API4 成交預篩免掃權證", len(skipped))
-        return _moneydj_apply_turnover_threshold(keep, target_key)
+        return filter_turnover(keep)
 
     sample_size = min(MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE, len(skipped))
     sample = random.Random(target_dt.toordinal()).sample(skipped, sample_size) if sample_size else []
@@ -28502,7 +28544,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
     # 被限流熔斷：本輪本來就無法繼續抓，不要退回 5 萬檔全市場掃描；
     # 回傳有成交清單只是讓本輪快速收尾，下次執行會重新抽查。
     if _MONEYDJ_CIRCUIT_OPEN:
-        return _moneydj_apply_turnover_threshold(keep, target_key)
+        return filter_turnover(keep)
 
     # 抽查本身大多失敗時沒有任何證據，不可據此免掃；正常情況失敗率約 4%
     # （MoneyDJ 未收錄的指數／商品型權證）。
@@ -28514,7 +28556,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
         return scan_warrants
 
     print(
-        f"  ⚡ API4 成交預篩：目標日有成交 {len(keep):,} 檔照掃｜無成交 {len(skipped):,} 檔免掃"
+        f"  ⚡ API4 成交預篩：其餘 {len(keep):,} 檔照掃｜官方確認零成交 {len(skipped):,} 檔免掃"
         f"｜抽查無成交 {len(sample):,} 檔（成功 {audit_ok:,}）皆無分點資料"
     )
     count_event("API4 成交預篩免掃權證", len(skipped))
@@ -28534,7 +28576,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
                 )
         except Exception:
             pass
-    return _moneydj_apply_turnover_threshold(keep, target_key)
+    return filter_turnover(keep)
 
 
 # API4 預篩斷點續跑：
@@ -28548,7 +28590,7 @@ MONEYDJ_PRESCAN_CHECKPOINT_ENABLED = os.getenv(
     "MONEYDJ_PRESCAN_CHECKPOINT_ENABLED", "1"
 ).strip().lower() not in ("0", "false", "no")
 MONEYDJ_PRESCAN_CHECKPOINT_EVERY = max(
-    int(os.getenv("MONEYDJ_PRESCAN_CHECKPOINT_EVERY", "1000")),
+    int(os.getenv("MONEYDJ_PRESCAN_CHECKPOINT_EVERY", "100")),
     100,
 )
 # 斷點超過這個時數就不沿用：MoneyDJ 當日資料可能還在補，太舊的結果不可信。
@@ -28645,6 +28687,7 @@ def _moneydj_scan_candidates(
     scan_days_override=None,
     exact_target_date=False,
     window_start_date=None,
+    apply_turnover=True,
 ):
     global _MONEYDJ_SOURCE_REACHABLE
     global MONEYDJ_PRESCAN_SUCCESSFUL_REQUESTS, MONEYDJ_PRESCAN_TOTAL_REQUESTS
@@ -28758,7 +28801,9 @@ def _moneydj_scan_candidates(
         and not window_start_date
         and scan_warrants
     ):
-        scan_warrants = _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one)
+        scan_warrants = _moneydj_prescan_traded_only_filter(
+            scan_warrants, target_dt, scan_one, apply_turnover=apply_turnover,
+        )
         MONEYDJ_PRESCAN_TOTAL_REQUESTS = len(scan_warrants)
 
     candidates = {}
@@ -30000,7 +30045,7 @@ def _api5_json_default(value):
 
 
 def _load_api5_checkpoint(target_date):
-    """回傳 {"權證|券商": {"status": "ok"/"missing", "records": [...]}}；不符或過期回傳空 dict。"""
+    """只沿用成功取得當日明細的組合；曾缺資料的組合要重新查。"""
     if not (USE_CACHE and MONEYDJ_API5_CHECKPOINT_ENABLED):
         return {}
     path = _api5_checkpoint_path(target_date)
@@ -30009,13 +30054,23 @@ def _load_api5_checkpoint(target_date):
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if normalize_date_str(data.get("target", "")) != normalize_date_str(target_date):
+        target_key = normalize_date_str(target_date)
+        if not target_key or normalize_date_str(data.get("target", "")) != target_key:
             return {}
         saved_at = datetime.strptime(data.get("saved_at", ""), "%Y-%m-%d %H:%M:%S")
         age_days = (datetime.now() - saved_at).total_seconds() / 86400
         if age_days > MONEYDJ_API5_CHECKPOINT_KEEP_DAYS:
             return {}
-        done = dict(data.get("done") or {})
+        done = {}
+        for key, entry in (data.get("done") or {}).items():
+            if not isinstance(entry, dict) or entry.get("status") != "ok":
+                continue
+            records = entry.get("records")
+            if isinstance(records, list) and records and all(
+                isinstance(record, dict) and normalize_date_str(record.get("日期", "")) == target_key
+                for record in records
+            ):
+                done[key] = entry
         print(
             f"  ♻️ API5 當日快照斷點續跑：沿用 {len(done):,} 組已完成結果"
             f"｜存檔時間 {data.get('saved_at')}"
@@ -30060,7 +30115,7 @@ def _save_api5_checkpoint(target_date, done):
         print(f"  ⚠️ API5 斷點寫入失敗：{type(exc).__name__}: {exc}")
 
 
-def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
+def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date, *, for_comparison=False):
     global _MONEYDJ_TARGET_DATE, _MONEYDJ_TARGET_DATE_OK, _MONEYDJ_API5_FAILED_COUNT
     global _MONEYDJ_API5_MISSING_TARGET_COUNT, _MONEYDJ_API5_UNCOVERED_TARGET_COUNT
     global _MONEYDJ_API5_EXPANDED_RETRY_COUNT
@@ -30086,7 +30141,8 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
         return baseline
 
     # 今日優先只查最近出現過的組合，分點第一次買的權證會漏掉；repair 一律完整預篩。
-    if MONEYDJ_DAILY_TODAY_FIRST and not workflow_is_repair():
+    today_first = MONEYDJ_DAILY_TODAY_FIRST and not workflow_is_repair() and not for_comparison
+    if today_first:
         candidates, latest_market_date, today_first_stats = (
             _moneydj_today_first_candidates(
                 warrants,
@@ -30105,6 +30161,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
             warrants, broker_map, _MONEYDJ_TARGET_DATE,
             history_empty=False,
             exact_target_date=True,
+            apply_turnover=not for_comparison,
         )
         _moneydj_report_new_pairs(
             candidates, warrants, broker_map, history_df, _MONEYDJ_TARGET_DATE
@@ -30130,7 +30187,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
         )
         return baseline
 
-    if MONEYDJ_PRESCAN_STRICT and MONEYDJ_PRESCAN_FAILED_CODES:
+    if (MONEYDJ_PRESCAN_STRICT or for_comparison) and MONEYDJ_PRESCAN_FAILED_CODES:
         print(
             f"  ⚠️ MONEYDJ_PRESCAN_STRICT=1：API4 預篩仍有 "
             f"{len(MONEYDJ_PRESCAN_FAILED_CODES):,} 檔失敗，"
@@ -30154,14 +30211,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
     fetch_candidates = []
     for candidate in candidates:
         entry = api5_ckpt_done.get(_api5_pair_key(candidate))
-        status_saved = entry.get("status") if isinstance(entry, dict) else ""
-        if status_saved == "missing":
-            _MONEYDJ_API5_MISSING_TARGET_COUNT += 1
-            missing_target_pairs.add((
-                str(candidate[0]).strip(),
-                normalize_broker_code_for_compare(candidate[6]),
-            ))
-        elif status_saved == "ok" and entry.get("records"):
+        if entry is not None:
             fetched_items.append({
                 "warrant_code": _normalize_warrant_code_for_identity(candidate[0]),
                 "warrant_name": candidate[1],
@@ -30182,15 +30232,12 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
 
     def api5_ckpt_record(candidate, ok, status, item):
         nonlocal api5_ckpt_dirty
-        if not ok:
+        if not ok or status != "ok" or not item:
             return
-        if status == "ok" and item:
-            entry = {"status": "ok", "records": item["df"].to_dict("records")}
-        elif status == "target_missing":
-            entry = {"status": "missing"}
-        else:
-            return
-        api5_ckpt_done[_api5_pair_key(candidate)] = entry
+        api5_ckpt_done[_api5_pair_key(candidate)] = {
+            "status": "ok",
+            "records": item["df"].to_dict("records"),
+        }
         api5_ckpt_dirty += 1
         if api5_ckpt_dirty >= MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY:
             _save_api5_checkpoint(_MONEYDJ_TARGET_DATE, api5_ckpt_done)
@@ -30316,7 +30363,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
         unresolved_candidates = next_unresolved
 
     _MONEYDJ_API5_FAILED_COUNT = len(unresolved_candidates)
-    if MONEYDJ_API5_STRICT and _MONEYDJ_API5_FAILED_COUNT > 0:
+    if (MONEYDJ_API5_STRICT or for_comparison) and _MONEYDJ_API5_FAILED_COUNT > 0:
         print(
             f"  ⚠️ daily 當日快照有 {_MONEYDJ_API5_FAILED_COUNT:,} 組 API5 失敗；"
             "保留原歷史快取，不寫入部分資料。"
@@ -30346,7 +30393,7 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
     #   1. 第一階段的市場發布驗證（確認目標日對方真的有資料）
     #   2. API5／API6 的連線失敗計數（MONEYDJ_API5_STRICT）
     # 這兩道守住，兩者都沒有被放寬。
-    if MONEYDJ_DAILY_TODAY_FIRST and not workflow_is_repair() and missing_target_pairs:
+    if today_first and missing_target_pairs:
         print(
             f"  ℹ️ 今日優先模式：{len(missing_target_pairs):,} 組今天沒有交易紀錄，"
             "屬正常情形（候選來自歷史活躍組合，非當日確認）。"
@@ -30447,14 +30494,15 @@ def refresh_history_from_moneydj(warrants, broker_map, history_df, target_date):
     else:
         identity_stats = {"rows": 0}
 
-    combined = save_history_cache(
-        combined,
-        fetched_items=fetched_items,
-        previous_history_empty=False,
-    )
+    if not for_comparison:
+        combined = save_history_cache(
+            combined,
+            fetched_items=fetched_items,
+            previous_history_empty=False,
+        )
     _MONEYDJ_TARGET_DATE_OK = True
     print(
-        f"  ✅ daily 只替換當日原始資料：{_MONEYDJ_TARGET_DATE}｜"
+        f"  ✅ {'比對用 MoneyDJ 快照' if for_comparison else 'daily 只替換當日原始資料'}：{_MONEYDJ_TARGET_DATE}｜"
         f"當日 {len(new_df) if new_df is not None else 0:,} 列｜"
         f"完整歷史保留 {len(combined):,} 列"
     )
@@ -30580,6 +30628,283 @@ def event_dates_touched_by_sells_on(
     return sorted(affected)
 
 
+WARRANT_DATA_SOURCE = os.getenv("WARRANT_DATA_SOURCE", "finmind").strip().lower()
+WARRANT_COMPARE_SOURCES = os.getenv("WARRANT_COMPARE_SOURCES", "0").strip().lower() in ("1", "true", "yes")
+FINMIND_API_BASE = "https://api.finmindtrade.com/api/v4"
+FINMIND_WARRANT_FIRST_DATE = "2023/06/21"
+WARRANT_TRADE_FIELDS = ["買進股數", "賣出股數", "買進金額", "賣出金額"]
+WARRANT_TRADE_KEYS = ["日期", "權證代號", "券商代號"]
+WARRANT_COMPARE_AMOUNT_TWD = 20
+WARRANT_COMPARE_AMOUNT_RATIO_DIVISOR = 1000  # 以兩邊較大的金額為基準，容許 0.1%。
+FINMIND_HISTORY_COLUMNS = [
+    *WARRANT_TRADE_KEYS, "權證名稱", "標的股", "標的名稱", "分點", "分點名稱",
+    *WARRANT_TRADE_FIELDS, "買超股數", "買超金額",
+]
+
+
+class FinMindWarrantError(RuntimeError):
+    pass
+
+
+class FinMindWarrantClient:
+    def __init__(self, token):
+        if not token:
+            raise FinMindWarrantError("缺少 FINMIND_TOKEN，請設定 Sponsor 帳號的 API token。")
+        self.headers = {"Authorization": f"Bearer {token}"}
+        self.next_request_at = 0.0
+        self.published_days = set()
+
+    def get_rows(self, endpoint, params, description):
+        for attempt in range(3):
+            time.sleep(max(self.next_request_at - time.monotonic(), 0.0))
+            self.next_request_at = time.monotonic() + 1.0
+            try:
+                response = get_thread_session().get(
+                    f"{FINMIND_API_BASE}/{endpoint}", headers=self.headers,
+                    params=params, timeout=(8, 60),
+                )
+                status = response.status_code
+                if status >= 500:
+                    raise requests.exceptions.HTTPError()
+                if status in (401, 403):
+                    raise FinMindWarrantError(f"{description} HTTP {status}，請確認 token 與 Sponsor 權限。")
+                if status in (402, 429):
+                    raise FinMindWarrantError(f"{description} HTTP {status}，本輪停止；稍後可接續已存進度。")
+                if status != 200:
+                    raise FinMindWarrantError(f"{description} HTTP {status}。")
+                payload = response.json(parse_float=Decimal)
+                if not isinstance(payload, dict):
+                    raise FinMindWarrantError(f"{description} 回應格式異常。")
+                api_status = str(payload.get("status", ""))
+                if api_status != "200" or not isinstance(payload.get("data"), list):
+                    raise FinMindWarrantError(f"{description} 回傳錯誤或資料格式異常（狀態 {api_status!r}）。")
+                return payload["data"]
+            except (requests.exceptions.RequestException, ValueError) as exc:
+                if attempt == 2:
+                    raise FinMindWarrantError(f"{description} 網路或 JSON 回應失敗（{type(exc).__name__}）。") from None
+                time.sleep(2 ** (attempt + 1))
+
+    def trading_days(self, target_date):
+        target = parse_date(target_date)
+        start = target - timedelta(days=max(365, HISTORY_RETENTION_TRADING_DAYS * 2 + 60))
+        rows = self.get_rows(
+            "data", {"dataset": "TaiwanStockTradingDate", "start_date": start.strftime("%Y-%m-%d"),
+                     "end_date": target.strftime("%Y-%m-%d")}, "FinMind 交易日曆",
+        )
+        days = {normalize_date_str(row.get("date", "")) for row in rows if isinstance(row, dict)}
+        return sorted(day for day in days if parse_date(day) and FINMIND_WARRANT_FIRST_DATE <= day <= target_date)
+
+    def branch_day(self, branch, target_date):
+        path = finmind_branch_cache_path(branch, target_date)
+        if USE_CACHE and path.is_file():
+            try:
+                cached = json.loads(path.read_text(encoding="utf-8"))
+                if cached["branch"] == branch and cached["date"] == target_date:
+                    records = cached["data"]
+                    if isinstance(records, dict) and all(
+                        isinstance(pair, list) and len(pair) == 4
+                        and all(type(value) is int and value >= 0 for value in pair)
+                        for pair in records.values()
+                    ):
+                        self.published_days.add(target_date)
+                        return records
+            except (OSError, KeyError, TypeError, ValueError):
+                pass
+
+        rows = self.get_rows(
+            "taiwan_stock_warrant_trading_daily_report",
+            {"securities_trader_id": branch, "date": target_date.replace("/", "-")},
+            f"FinMind {target_date} 分點 {branch}",
+        )
+        records = aggregate_finmind_branch_rows(rows, branch, target_date)
+        if records:
+            self.published_days.add(target_date)
+            if USE_CACHE:
+                save_finmind_branch_day(path, branch, target_date, records)
+        return records
+
+
+def finmind_branch_cache_path(branch, target_date):
+    # GitHub runner 與 Windows 使用相同檔名，大小寫不同的分點也不會碰撞。
+    branch_key = branch.encode("utf-8").hex()
+    return Path(CACHE_DIR, "finmind_branch_days", target_date.replace("/", ""), f"{branch_key}.json")
+
+
+def save_finmind_branch_day(path, branch, target_date, records):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    temp.write_text(json.dumps({"branch": branch, "date": target_date, "data": records}), encoding="utf-8")
+    os.replace(temp, path)
+
+
+def aggregate_finmind_branch_rows(rows, branch, target_date):
+    totals = {}
+    for row in rows:
+        try:
+            received_branch = str(row["securities_trader_id"]).strip()
+            received_date = normalize_date_str(row["date"])
+            if received_branch != branch:
+                raise ValueError(f"分點代號不符，請求 {branch!r}，回傳 {received_branch!r}")
+            if received_date != target_date:
+                raise ValueError(f"交易日不符，請求 {target_date!r}，回傳 {received_date!r}")
+            code = _normalize_warrant_code_for_identity(row["stock_id"])
+            price = Decimal(str(row["price"]))
+            buy = Decimal(str(row["buy"]))
+            sell = Decimal(str(row["sell"]))
+            if not code or not all(value.is_finite() and value >= 0 for value in (price, buy, sell)):
+                raise ValueError("代號或數值不合法")
+            if buy != int(buy) or sell != int(sell) or ((buy or sell) and price == 0):
+                raise ValueError("股數或成交價不合法")
+        except (KeyError, TypeError, ValueError, InvalidOperation) as exc:
+            raise FinMindWarrantError(f"FinMind {target_date} 分點 {branch} 明細欄位異常（{exc}）。") from None
+        if not (buy or sell):
+            continue
+        total = totals.setdefault(code, [0, 0, Decimal(0), Decimal(0)])
+        total[0] += int(buy)
+        total[1] += int(sell)
+        total[2] += price * buy
+        total[3] += price * sell
+    return {code: [buy, sell, round(buy_amount), round(sell_amount)]
+            for code, (buy, sell, buy_amount, sell_amount) in totals.items()}
+
+
+def fetch_finmind_warrant_day(client, warrants, broker_map, target_date):
+    intervals = _warrant_interval_index_for(warrants)
+    if not intervals:
+        raise FinMindWarrantError(f"{target_date} 找不到有效的官方認購權證清單。")
+    target_day = parse_date(target_date).date()
+    snapshots = {branch: client.branch_day(branch, target_date) for _, branch in broker_map.values()}
+    if target_date not in client.published_days and not client.branch_day("5920", target_date):
+        raise FinMindWarrantError(f"{target_date} 所選分點及參考分點皆空，尚無法確認當日資料已發布。")
+    if USE_CACHE and target_date < datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d"):
+        for branch, snapshot in snapshots.items():
+            if not snapshot:
+                path = finmind_branch_cache_path(branch, target_date)
+                save_finmind_branch_day(path, branch, target_date, snapshot)
+
+    records = []
+    for label, (broker_name, branch) in broker_map.items():
+        for code, (buy, sell, buy_amount, sell_amount) in snapshots[branch].items():
+            warrant = _warrant_interval_at_date(intervals.get(code), target_day)
+            if warrant is None:
+                continue  # 和 MoneyDJ 使用相同的日期化官方認購權證母體。
+            records.append({
+                "日期": target_date, "權證代號": code, "券商代號": branch,
+                "權證名稱": warrant.get("名稱", ""), "標的股": warrant.get("標的股", ""),
+                "標的名稱": warrant.get("標的名稱", ""), "分點": label, "分點名稱": broker_name,
+                "買進股數": buy, "賣出股數": sell, "買進金額": buy_amount, "賣出金額": sell_amount,
+                "買超股數": buy - sell, "買超金額": buy_amount - sell_amount,
+            })
+    if not records and not _warrant_lookup(warrants, target_date):
+        raise FinMindWarrantError(f"{target_date} 不在官方認購權證清單的日期範圍內。")
+    return pd.DataFrame.from_records(records, columns=FINMIND_HISTORY_COLUMNS)
+
+
+def refresh_history_from_finmind(client, warrants, broker_map, baseline, target_date, *, rebuild):
+    days = client.trading_days(target_date)
+    # 目標日已由官方行情確認。FinMind 日曆更新比日檔慢時仍直接查當日。
+    days = sorted(set(days) | {target_date})[-HISTORY_RETENTION_TRADING_DAYS:]
+    if len(days) < HISTORY_RETENTION_TRADING_DAYS:
+        raise FinMindWarrantError(f"回測只確認 {len(days)} 個交易日，設定需要 {HISTORY_RETENTION_TRADING_DAYS} 日。")
+    records = baseline.copy() if baseline is not None and not baseline.empty else pd.DataFrame(columns=FINMIND_HISTORY_COLUMNS)
+    dates = records["日期"].map(normalize_date_str)
+    branches = records["券商代號"].map(normalize_broker_code_for_compare)
+    existing_days = set(dates)
+    existing_branches = set(branches[dates.isin(days)])
+    new_brokers = {label: info for label, info in broker_map.items() if info[1] not in existing_branches}
+    plan = {
+        day: broker_map if rebuild or day == target_date or day not in existing_days else new_brokers
+        for day in days
+    }
+    plan = {day: scope for day, scope in plan.items() if scope}
+    print(f"【FinMind】{len(plan):,} 個交易日，最多 {sum(map(len, plan.values())):,} 次分點查詢（含可沿用的斷點）")
+    verified = []
+    replace = pd.Series(False, index=records.index)
+    for index, (day, scope) in enumerate(plan.items(), 1):
+        verified.append(fetch_finmind_warrant_day(client, warrants, scope, day))
+        replace |= (dates == day) & branches.isin({info[1] for info in scope.values()})
+        if index % 10 == 0 or index == len(plan):
+            print(f"  FinMind 已核對 {index:,}/{len(plan):,} 日｜{day}", flush=True)
+    combined = pd.concat([records.loc[~replace], *verified], ignore_index=True)
+    if combined.empty:
+        raise FinMindWarrantError("驗證通過的範圍沒有可供回測的認購權證交易。")
+    combined = combined.sort_values(WARRANT_TRADE_KEYS).reset_index(drop=True)
+    save_history_cache(combined)
+    return combined
+
+
+def compare_warrant_sources(finmind, moneydj, target_date):
+    target_date = normalize_date_str(target_date)
+
+    def prepare(frame, source):
+        rows = frame.reindex(columns=WARRANT_TRADE_KEYS + WARRANT_TRADE_FIELDS).copy()
+        if rows.isna().any().any():
+            raise ValueError(f"{source} 比對資料有缺值，無法確認買賣數值。")
+        rows["日期"] = rows["日期"].map(normalize_date_str)
+        rows["權證代號"] = rows["權證代號"].map(_normalize_warrant_code_for_identity)
+        rows["券商代號"] = rows["券商代號"].map(normalize_broker_code_for_compare)
+        if rows["日期"].ne(target_date).any() or rows[["權證代號", "券商代號"]].eq("").any().any():
+            raise ValueError(f"{source} 有非 {target_date} 或缺少代號的紀錄，無法進行同日比對。")
+        for column in WARRANT_TRADE_FIELDS:
+            rows[column] = pd.to_numeric(rows[column], errors="raise").astype("Int64")
+        return rows
+
+    comparison = prepare(finmind, "FinMind").merge(
+        prepare(moneydj, "MoneyDJ"), how="outer", on=WARRANT_TRADE_KEYS,
+        suffixes=("_FinMind", "_MoneyDJ"), indicator=True, validate="one_to_one",
+    )
+    share_diff = pd.Series(False, index=comparison.index)
+    amount_diff = share_diff.copy()
+    amount_over_tolerance = share_diff.copy()
+    suspected_lot_unit = share_diff.copy()
+    for field in WARRANT_TRADE_FIELDS:
+        finmind_values = comparison[f"{field}_FinMind"].fillna(0)
+        moneydj_values = comparison[f"{field}_MoneyDJ"].fillna(0)
+        delta = finmind_values - moneydj_values
+        comparison[f"{field}_差額_FinMind減MoneyDJ"] = delta
+        if field.endswith("股數"):
+            share_diff |= delta.ne(0)
+            suspected_lot_unit |= finmind_values.gt(0) & moneydj_values.gt(0) & (
+                finmind_values.eq(moneydj_values * 1000) | moneydj_values.eq(finmind_values * 1000)
+            )
+        else:
+            amount_diff |= delta.ne(0)
+            finmind_amount = finmind_values.abs()
+            moneydj_amount = moneydj_values.abs()
+            larger = finmind_amount.where(finmind_amount.ge(moneydj_amount), moneydj_amount)
+            relative_tolerance = larger // WARRANT_COMPARE_AMOUNT_RATIO_DIVISOR
+            amount_over_tolerance |= delta.abs().gt(WARRANT_COMPARE_AMOUNT_TWD) & delta.abs().gt(relative_tolerance)
+
+    left_only = comparison["_merge"].eq("left_only")
+    right_only = comparison["_merge"].eq("right_only")
+    both = comparison["_merge"].eq("both")
+    differs = share_diff | amount_over_tolerance
+    exact = both & ~differs & ~amount_diff
+    within_amount_tolerance = both & ~differs & amount_diff
+    comparison["結果"] = "一致"
+    comparison.loc[both & differs, "結果"] = "數值不同"
+    comparison.loc[left_only, "結果"] = "僅 FinMind"
+    comparison.loc[right_only, "結果"] = "僅 MoneyDJ"
+    comparison["比對說明"] = ""
+    comparison.loc[exact, "比對說明"] = "完全相同"
+    comparison.loc[within_amount_tolerance, "比對說明"] = "金額容差內"
+    comparison.loc[both & share_diff & ~amount_over_tolerance, "比對說明"] = "股數不同"
+    comparison.loc[both & ~share_diff & amount_over_tolerance, "比對說明"] = "金額超出容差"
+    comparison.loc[both & share_diff & amount_over_tolerance, "比對說明"] = "股數不同且金額超出容差"
+    comparison["疑似股數單位差異（1000倍）"] = both & suspected_lot_unit
+    path = Path(OUTPUT_DIR, f"warrant_source_comparison_{target_date.replace('/', '')}.csv")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    comparison.drop(columns="_merge").sort_values(WARRANT_TRADE_KEYS).to_csv(temp, index=False, encoding="utf-8-sig")
+    os.replace(temp, path)
+    print(f"  比對 {target_date}｜完全相同 {exact.sum():,}"
+          f"｜金額容差內 {within_amount_tolerance.sum():,}｜數值不同 {(both & differs).sum():,}"
+          f"｜僅 FinMind {left_only.sum():,}｜僅 MoneyDJ {right_only.sum():,}")
+    print(f"  金額容差 {WARRANT_COMPARE_AMOUNT_TWD} 元或較大金額的 {100 / WARRANT_COMPARE_AMOUNT_RATIO_DIVISOR:g}%"
+          f"｜疑似股數單位差異 {(both & suspected_lot_unit).sum():,} 筆")
+    print(f"  比對明細 {path}")
+
+
 def history_for_report(history_df, broker_map, target_date):
     """報表只讀本次分點與統計日以前資料，保留持久化快取中的其他日期與分點。"""
     if history_df is None or history_df.empty:
@@ -30664,28 +30989,42 @@ def _main_impl():
     degraded_mode = False
     degraded_original_target = ""
     configure_run_mode()
+    if WARRANT_DATA_SOURCE not in ("finmind", "moneydj"):
+        print("  ⛔ WARRANT_DATA_SOURCE 只接受 finmind 或 moneydj。")
+        return EXIT_CODE_ABORTED
+    use_finmind = WARRANT_DATA_SOURCE == "finmind" or WARRANT_COMPARE_SOURCES
+    if use_finmind and (WARRANT_COMPARE_SOURCES or not workflow_is_longterm()):
+        try:
+            finmind = FinMindWarrantClient((os.getenv("FINMIND_TOKEN") or os.getenv("FINMIND_API_TOKEN") or "").strip())
+        except FinMindWarrantError as exc:
+            print(f"  ⛔ {exc}")
+            return EXIT_CODE_ABORTED
 
     # 先確認分點歷史快取讀得出來；壞掉就立刻停，不要先跑完母體與 API4 才發現。
-    if USE_CACHE and not ensure_history_cache_readable():
+    if USE_CACHE and not WARRANT_COMPARE_SOURCES and not ensure_history_cache_readable():
         return EXIT_CODE_ABORTED
 
     today_fn = datetime.today().strftime("%Y%m%d")
     output_run_stamp = datetime.today().strftime("%Y%m%d_%H%M%S")
-    output_path = os.path.join(OUTPUT_DIR, f"warrant_backtest_MONEYDJ_ABCDE_{output_run_stamp}.xlsx")
+    output_path = os.path.join(OUTPUT_DIR, f"warrant_backtest_{WARRANT_DATA_SOURCE.upper()}_ABCDE_{output_run_stamp}.xlsx")
 
     print(f"\n認購權證特定分點買超回測 ABCDE Hybrid V10.1 | {today_fn}")
-    if workflow_is_repair() and REPAIR_FULL_HISTORY_FROM_MONEYDJ_ENABLED:
+    if WARRANT_COMPARE_SOURCES:
+        print("資料來源：FinMind 與 MoneyDJ 同日比對")
+    elif use_finmind:
+        print("資料來源：FinMind Sponsor 分點日檔＋歷史快取＋官方行情")
+    elif workflow_is_repair() and REPAIR_FULL_HISTORY_FROM_MONEYDJ_ENABLED:
         print(
             f"資料來源：repair=MoneyDJ API4 全區間掃描＋API5 取回最近 "
             f"{HISTORY_RETENTION_TRADING_DAYS} 交易日完整歷史"
         )
     else:
         print("資料來源：daily=完整歷史快取＋MoneyDJ 目標交易日 API4／API5＋官方權證／行情來源")
-    print("權證母體：TWSE／TPEx 官方權證基本資料＋ISIN 一覽表（本版不使用 FinMind）")
+    print("權證母體：TWSE／TPEx 官方權證基本資料＋ISIN 一覽表")
     print("新制分類：同一分點 × 同一標的 × 同一天 = 1 筆事件")
     print(f"程式版本：{PROGRAM_BUILD_ID}")
     print(f"工作流模式：WORKFLOW_MODE={WORKFLOW_MODE}｜RUN_MODE={RUN_MODE}")
-    if WORKFLOW_MODE == "daily":
+    if WORKFLOW_MODE == "daily" and not use_finmind:
         if MONEYDJ_DAILY_TODAY_FIRST:
             budget_text = (
                 f"探索預算 {MONEYDJ_DISCOVERY_BUDGET:,} 次"
@@ -30698,8 +31037,7 @@ def _main_impl():
             )
         else:
             print(
-                "抓取策略：⚪ 全市場預篩（舊流程，約 41,200 次 API4）"
-                "｜設 MONEYDJ_DAILY_TODAY_FIRST=1 可切換成今日優先兩階段"
+                "抓取策略：⚪ 全市場預篩，使用官方零成交資料減少 API4，依斷點接續"
             )
     print("=" * 70)
 
@@ -30711,44 +31049,80 @@ def _main_impl():
         return EXIT_CODE_ABORTED
 
     _stage_t = time.perf_counter()
-    broker_map = filter_broker_map_for_active_targets(find_broker_codes_moneydj(warrants))
+    broker_map = filter_broker_map_for_active_targets(FALLBACK if use_finmind else find_broker_codes_moneydj(warrants))
     record_stage_seconds("Step2 分點代號", time.perf_counter() - _stage_t)
     if not broker_map:
-        print("  ⚠️ MoneyDJ 分點代號無法取得，本次停止，不修改 Google Sheet。")
+        print("  ⚠️ 分點代號無法取得，本次停止，不修改 Google Sheet。")
         return EXIT_CODE_ABORTED
 
-    _stage_t = time.perf_counter()
-    run_automatic_cache_maintenance(warrants)
-    record_stage_seconds("快取維護", time.perf_counter() - _stage_t)
-    if workflow_is_longterm():
+    if not WARRANT_COMPARE_SOURCES and not use_finmind:
+        _stage_t = time.perf_counter()
+        run_automatic_cache_maintenance(warrants)
+        record_stage_seconds("快取維護", time.perf_counter() - _stage_t)
+    if workflow_is_longterm() and not WARRANT_COMPARE_SOURCES:
         run_longterm_workflow(warrants, broker_map, output_path, program_start)
         return
 
     market_target_date = resolve_latest_trading_date_on_or_before(datetime.today())
-    history_cache_df = load_history_cache()
+    history_cache_df = None if WARRANT_COMPARE_SOURCES else load_history_cache()
+    if use_finmind:
+        issues = _moneydj_scan_universe_problems(broker_map)
+        if issues:
+            print("  ⛔ 權證母體或分點設定未通過驗證：" + "｜".join(issues))
+            return EXIT_CODE_ABORTED
+        target_date = normalize_date_str(market_target_date)
+        if MONEYDJ_DAILY_TARGET_DATE:
+            requested = parse_date(MONEYDJ_DAILY_TARGET_DATE)
+            if requested is None or resolve_latest_trading_date_on_or_before(requested) != normalize_date_str(requested):
+                print("  ⛔ 指定補跑日必須是已確認的交易日。")
+                return EXIT_CODE_ABORTED
+            target_date = normalize_date_str(requested)
+        if not parse_date(target_date) or target_date < FINMIND_WARRANT_FIRST_DATE:
+            print(f"  ⛔ FinMind 權證分點資料自 {FINMIND_WARRANT_FIRST_DATE} 起提供。")
+            return EXIT_CODE_ABORTED
+        taipei_now = datetime.now(timezone(timedelta(hours=8)))
+        if target_date == taipei_now.strftime("%Y/%m/%d") and taipei_now.hour < 18:
+            print(f"  ⛔ {target_date} 尚未到 FinMind 公告的 18:00 更新時間。")
+            return EXIT_CODE_ABORTED
+        try:
+            if WARRANT_COMPARE_SOURCES:
+                compare_dir = Path(OUTPUT_DIR)
+                compare_dir.mkdir(parents=True, exist_ok=True)
+                (compare_dir / "warrant_comparison_date.txt").write_text(target_date, encoding="ascii")
+                finmind_day = fetch_finmind_warrant_day(finmind, warrants, broker_map, target_date)
+                print(f"  FinMind {target_date} 已取得 {len(finmind_day):,} 筆認購權證交易組合"
+                      f"｜有認購交易的分點 {finmind_day['券商代號'].nunique():,}/{len(broker_map):,}｜開始 MoneyDJ 比對")
+                moneydj_day = refresh_history_from_moneydj(
+                    warrants, broker_map, None, target_date, for_comparison=True,
+                )
+                if not _MONEYDJ_TARGET_DATE_OK:
+                    if moneydj_blocked_this_run():
+                        return moneydj_report_partial_progress(target_date)
+                    print(f"  ⛔ MoneyDJ {target_date} 未完成完整性驗證，暫不產出比對。")
+                    return EXIT_CODE_ABORTED
+                compare_warrant_sources(finmind_day, moneydj_day, target_date)
+                return
+            history_cache_df = refresh_history_from_finmind(
+                finmind, warrants, broker_map, history_cache_df, target_date, rebuild=workflow_is_repair(),
+            )
+        except (FinMindWarrantError, OSError, ValueError) as exc:
+            print(f"  ⛔ {exc}")
+            return EXIT_CODE_ABORTED
+        _PRICE_PLAN_MAX_PUBLISHED_DATE = target_date
 
-    # ── AUDIT8：跑 API4 之前先確認 API5 活著 ─────────────────────────
-    # 舊版順序是「API4 預篩 50 分鐘 → API5 →（全掛）→ 什麼都不寫」，
-    # 那 50 分鐘一定先被花掉。這裡改成 30 秒內就決定今天要不要跑。
-    print("\n【Step 0】MoneyDJ API5 前置探測（避免白跑 API4 預篩）...")
-    _stage_t = time.perf_counter()
-    api5_alive, api5_preflight_summary = preflight_check_moneydj_api5(
-        history_cache_df,
-        broker_map,
-    )
-    record_stage_seconds("Step0 API5 前置探測", time.perf_counter() - _stage_t)
-    if not api5_alive:
-        print(
-            f"  ⛔ MoneyDJ API5 目前不可用（{api5_preflight_summary}）。\n"
-            "     為避免再花 50 分鐘跑完 API4 預篩後才發現寫不出結果，本次直接結束。\n"
-            "     既有快取與 Google Sheet 完全沒有被修改，稍後重跑即可。"
-        )
-        print_moneydj_health_report()
-        if moneydj_blocked_this_run():
-            return moneydj_report_partial_progress(market_target_date)
-        return EXIT_CODE_ABORTED
+    if not use_finmind:
+        print("\n【Step 0】MoneyDJ API5 前置探測（避免白跑 API4 預篩）...")
+        _stage_t = time.perf_counter()
+        api5_alive, api5_preflight_summary = preflight_check_moneydj_api5(history_cache_df, broker_map)
+        record_stage_seconds("Step0 API5 前置探測", time.perf_counter() - _stage_t)
+        if not api5_alive:
+            print(f"  ⛔ MoneyDJ API5 目前不可用（{api5_preflight_summary}）。")
+            print_moneydj_health_report()
+            if moneydj_blocked_this_run():
+                return moneydj_report_partial_progress(market_target_date)
+            return EXIT_CODE_ABORTED
 
-    if workflow_is_repair() and REPAIR_FULL_HISTORY_FROM_MONEYDJ_ENABLED:
+    if not use_finmind and workflow_is_repair() and REPAIR_FULL_HISTORY_FROM_MONEYDJ_ENABLED:
         # repair 的基準日一樣先確認 MoneyDJ 是否已發布，避免用尚未更新的日期重建。
         repair_target_date, _ = resolve_moneydj_daily_published_date(
             warrants,
@@ -30797,7 +31171,7 @@ def _main_impl():
             f"完整歷史 {len(history_cache_df):,} 列｜"
             f"價格批次最晚基準日 {_PRICE_PLAN_MAX_PUBLISHED_DATE}"
         )
-    else:
+    elif not use_finmind:
         if history_cache_df is None or history_cache_df.empty:
             print(
                 "  ⚠️ daily 找不到可用的完整分點歷史快取；"
