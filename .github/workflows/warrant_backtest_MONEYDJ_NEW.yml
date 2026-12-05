@@ -1,4 +1,4 @@
-name: Warrant Backtest Google Sheet - MoneyDJ
+name: Warrant Backtest - FinMind / MoneyDJ
 
 on:
   workflow_dispatch:
@@ -13,6 +13,21 @@ on:
           - "精選五分點新分類"
           - "長期留單補價格"
           - "完整修補模式"
+
+      data_source:
+        description: "權證分點資料來源"
+        required: true
+        default: finmind
+        type: choice
+        options:
+          - finmind
+          - moneydj
+
+      compare_sources:
+        description: "只比對指定交易日的 FinMind 與 MoneyDJ，輸出 CSV"
+        required: false
+        default: false
+        type: boolean
 
       target_date:
         description: "補跑指定交易日 YYYY/MM/DD（留空＝自動抓最新已發布日）"
@@ -71,6 +86,8 @@ jobs:
       OUTPUT_DIR: output
       CACHE_DIR: warrant_cache
       PYTHON_FILE: warrant_backtest_moneydj.py
+      WARRANT_DATA_SOURCE: ${{ inputs.data_source || 'finmind' }}
+      WARRANT_COMPARE_SOURCES: ${{ inputs.compare_sources && '1' || '0' }}
 
       # ============================================================
       # MoneyDJ 抓取策略（AUDIT8 重點）
@@ -113,16 +130,7 @@ jobs:
       # ============================================================
       # MoneyDJ 併發與限流
       # ------------------------------------------------------------
-      # 實證資料（不要再往上調）：
-      #   15 req/s → 23,892 筆全數跑完，0 次限流
-      #   25 req/s → 約 4,000 筆就被擋，之後全程卡在冷卻
-      # 門檻落在 15~25 之間。15 是已知安全值，MAX 也鎖在 15，
-      # 不讓自動回升把速率推回危險區。
-      # 【2026/12/03 更新】MoneyDJ 改成依 IP 限流（Access denied (too many requests)），
-      # 5 req/s、2 req/s 都會被擋。改成「限額內分段執行」：
-      #   起始 1 req/s，之後每輪結束由程式自動學習（記在 warrant_cache/moneydj_rate_state.json）：
-      #   有 429 → 下次 = 被擋速率 × 0.6；沒 429 且成功 1,000 次以上 → 下次 × 1.2 往上試探。
-      # 速率很低，併發不需要多。
+      # 以原程式實測的 0.30 req/s 為上限，保留退避與斷點續跑。
       # ============================================================
       MONEYDJ_PRESCAN_WORKERS: "4"
       MONEYDJ_HISTORY_WORKERS: "4"
@@ -133,9 +141,9 @@ jobs:
 
       # 全域速率限制：被擋就自動減半，連續成功再緩慢回升。
       MONEYDJ_RATE_LIMIT_ENABLED: "1"
-      MONEYDJ_RATE_START_PER_SECOND: "1"
-      MONEYDJ_RATE_MIN_PER_SECOND: "0.3"
-      MONEYDJ_RATE_MAX_PER_SECOND: "5"
+      MONEYDJ_RATE_START_PER_SECOND: "0.30"
+      MONEYDJ_RATE_MIN_PER_SECOND: "0.10"
+      MONEYDJ_RATE_MAX_PER_SECOND: "0.30"
 
       # 限流偵測：
       #   HTTP 200 但 Content-Type 不是 json → 限流頁（57B 請稍候／22KB HTML）
@@ -162,17 +170,15 @@ jobs:
       # 歷史快取與 Google Sheet 不動，下一次執行自動接續；湊齊目標日才寫入。
       # ============================================================
       MONEYDJ_RUN_BUDGET_MINUTES: "270"
-      # 1＝沿用上一輪學到的速率並自動調整（1 req/s 已實測會被擋，維持自動學習）。
-      #    設 0 才會改用上面的 MONEYDJ_RATE_START_PER_SECOND 硬試。
+      # 沿用上一輪學到的速率，範圍受上方的最低與最高速率限制。
       MONEYDJ_RATE_STATE_ENABLED: "1"
       # MoneyDJ 進度每幾筆印一行（含實際速度、429 次數、預估剩餘時間）。
       MONEYDJ_PROGRESS_EVERY: "100"
-      # API4 成交金額門檻（元）：目標日成交金額低於此值的權證不掃，0＝關閉。
-      # 12/03 實測 5 萬：要掃的權證少 53%，仍涵蓋 94% 成交金額；A 類事件不受影響。
-      MONEYDJ_PRESCAN_MIN_TURNOVER: "50000"
+      # 預設保留所有成交金額的權證。
+      MONEYDJ_PRESCAN_MIN_TURNOVER: "0"
       # 正式測速：跑順了自動加速（每 100 筆成功且滿 2 分鐘 ×1.15），這裡是上限。
       # 12/05 實測 0.69 會被 429，0.30 可連跑數小時。設 MONEYDJ_AUTO_SPEED_TEST: "0" 可關閉測速。
-      MONEYDJ_DAILY_RATE_MAX: "0.5"
+      MONEYDJ_DAILY_RATE_MAX: "0.30"
       # 分段未完成時自動接續下一輪：最多連續幾輪（防止長期封鎖時無限空轉），
       # 以及被 429 熔斷後要等幾分鐘才觸發下一輪（時間預算用完則立即接續）。
       MONEYDJ_AUTO_CONTINUE_MAX: "12"
@@ -180,10 +186,10 @@ jobs:
       MONEYDJ_RATE_AFTER_429_FACTOR: "0.6"
       MONEYDJ_RATE_PROBE_UP_FACTOR: "1.2"
       MONEYDJ_RATE_PROBE_MIN_SUCCESSES: "1000"
-      MONEYDJ_PRESCAN_CHECKPOINT_EVERY: "200"
+      MONEYDJ_PRESCAN_CHECKPOINT_EVERY: "100"
       MONEYDJ_PRESCAN_CHECKPOINT_MAX_AGE_HOURS: "36"
       MONEYDJ_API5_CHECKPOINT_ENABLED: "1"
-      MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY: "200"
+      MONEYDJ_API5_CHECKPOINT_FLUSH_EVERY: "100"
       MONEYDJ_API5_CHECKPOINT_KEEP_DAYS: "3"
 
       # API5 前置探測：跑大量請求前先確認對方活著，掛了 30 秒內收手。
@@ -407,15 +413,19 @@ jobs:
           echo "執行方案：$PLAN"
           echo "WORKFLOW_MODE：$WORKFLOW_MODE"
           echo "RUN_MODE：$RUN_MODE"
-          if [[ "$WORKFLOW_MODE" == "daily" && "${MONEYDJ_DAILY_TODAY_FIRST}" == "1" ]]; then
+          if [[ "$WARRANT_COMPARE_SOURCES" == "1" ]]; then
+            echo "抓取策略：FinMind 與 MoneyDJ 同日比對"
+          elif [[ "$WARRANT_DATA_SOURCE" == "finmind" ]]; then
+            echo "抓取策略：FinMind 按分點與交易日查詢"
+          elif [[ "$WORKFLOW_MODE" == "daily" && "${MONEYDJ_DAILY_TODAY_FIRST}" == "1" ]]; then
             echo "抓取策略：今日優先兩階段（MONEYDJ_DAILY_TODAY_FIRST=1）"
             echo "探索預算：${MONEYDJ_DISCOVERY_BUDGET}（0＝只查已知組合）"
           elif [[ "$WORKFLOW_MODE" == "daily" ]]; then
-            echo "抓取策略：完整預篩（只掃目標日有成交的權證，每次抽查自我驗證）＋自動補缺日"
+            echo "抓取策略：完整預篩＋自動補缺日"
           else
             echo "抓取策略：完整掃描（repair／longterm 不受今日優先影響）"
           fi
-          echo "資料來源：TWSE／TPEx 官方權證母體＋MoneyDJ API4／API5／API6"
+          echo "選擇的分點資料來源：$WARRANT_DATA_SOURCE"
           echo "=========================================="
 
       - name: Install dependencies
@@ -439,14 +449,16 @@ jobs:
             google-auth \
             "psycopg[binary]"
 
-      - name: Run MoneyDJ warrant backtest
+      - name: Run warrant backtest or source comparison
+        env:
+          FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN || secrets.FINMIND_API_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p output warrant_cache
 
           SCRIPT_PATH="$PYTHON_FILE"
-          EXPECTED_BUILD_ID="OFFICIAL-TWSE-TPEX-GSHEET-MTM60-DELISTED-REPAIR-SHAPEDETECT-20260903-R18-AUDIT8"
+          EXPECTED_BUILD_ID='PROGRAM_BUILD_ID = "WARRANT-BACKTEST-FINMIND-SPONSOR-MONEYDJ-20261205"'
 
           if [[ ! -f "$SCRIPT_PATH" ]]; then
             echo "找不到程式碼：$SCRIPT_PATH"
@@ -465,7 +477,7 @@ jobs:
           fi
 
           # 完整修補一定要鎖定明確的試算表 ID，禁止依名稱誤寫到別份檔案。
-          if [[ "${WORKFLOW_MODE:-daily}" == "repair" && -z "${GOOGLE_SHEET_ID:-}" ]]; then
+          if [[ "${WORKFLOW_MODE:-daily}" == "repair" && "$WARRANT_COMPARE_SOURCES" != "1" && -z "${GOOGLE_SHEET_ID:-}" ]]; then
             echo "完整修補模式缺少 GOOGLE_SHEET_ID。"
             echo "請建立 GitHub Secret：GOOGLE_SHEET_ID_MONEYDJ。"
             exit 1
@@ -480,6 +492,9 @@ jobs:
           # tee 另存一份 log，供下方判斷本輪是「時間到」還是「被 429 熔斷」。
           python -u "$SCRIPT_PATH" 2>&1 | tee output/moneydj_run.log
           rc=${PIPESTATUS[0]}
+          if [[ -s output/warrant_comparison_date.txt ]]; then
+            printf 'WARRANT_RESOLVED_COMPARE_DATE=%s\n' "$(cat output/warrant_comparison_date.txt)" >> "$GITHUB_ENV"
+          fi
           set -e
           if [[ $rc -eq 3 ]]; then
             echo "MONEYDJ_PARTIAL=1" >> "$GITHUB_ENV"
@@ -540,6 +555,15 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
+      - name: Upload warrant source comparison
+        if: always() && inputs.compare_sources
+        uses: actions/upload-artifact@v4
+        with:
+          name: warrant-source-comparison
+          path: output/warrant_source_comparison_*.csv
+          if-no-files-found: ignore
+          retention-days: 14
+
       # MoneyDJ 診斷檔（失敗明細 JSONL、預篩失敗代號）留在 runner 的
       # output/warrant_cache 下，原本會隨 job 結束消失。出事時這些最有用。
       - name: Upload MoneyDJ diagnostics
@@ -568,6 +592,7 @@ jobs:
           && github.event_name == 'workflow_dispatch'
           && github.event.inputs.run_plan == '每日自動流程'
           && github.event.inputs.chain_repair == 'true'
+          && env.WARRANT_COMPARE_SOURCES != '1'
           && github.event.inputs.target_date == ''
           && env.MONEYDJ_PARTIAL != '1'
         env:
@@ -579,6 +604,7 @@ jobs:
           gh workflow run "$WORKFLOW_FILE" \
             --repo "$GITHUB_REPOSITORY" \
             --ref "$GITHUB_REF_NAME" \
+            -f data_source="$WARRANT_DATA_SOURCE" \
             -f run_plan="完整修補模式"
 
       # 限額內分段未完成（退出碼 3）→ 自動觸發下一輪接續，不必手動重跑。
@@ -602,6 +628,7 @@ jobs:
           IN_TODAY_FIRST: ${{ github.event.inputs.today_first }}
           IN_CHAIN_REPAIR: ${{ github.event.inputs.chain_repair }}
           IN_DEPTH: ${{ github.event.inputs.chain_depth }}
+          IN_COMPARE: ${{ github.event.inputs.compare_sources }}
         shell: bash
         run: |
           MAX_ROUNDS="${MONEYDJ_AUTO_CONTINUE_MAX:-12}"
@@ -626,7 +653,9 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --ref "$GITHUB_REF_NAME" \
             -f run_plan="${IN_PLAN:-每日自動流程}" \
-            -f target_date="${IN_TARGET:-}" \
+            -f target_date="${WARRANT_RESOLVED_COMPARE_DATE:-${IN_TARGET:-}}" \
+            -f data_source="$WARRANT_DATA_SOURCE" \
+            -f compare_sources="${IN_COMPARE:-false}" \
             -f today_first="${IN_TODAY_FIRST:-false}" \
             -f chain_repair="${IN_CHAIN_REPAIR:-false}" \
             -f auto_continue=true \
