@@ -801,7 +801,9 @@ _MONEYDJ_HOLD_ON_COUNT = 0
 _MONEYDJ_DAILY_PROBE_ACTIVE = False
 _MONEYDJ_DAILY_RATE_SUCCESSES = 0
 _MONEYDJ_DAILY_RATE_SINCE = 0.0
-_MONEYDJ_DAILY_RATE_MAX = 1.25
+# 正式測速的加速上限：2026/12/05 實測 0.69 req/s 數分鐘內就收到 429，
+# 0.30 可連跑數小時，因此上限壓在 0.50；可用環境變數調整。
+_MONEYDJ_DAILY_RATE_MAX = max(float(os.getenv("MONEYDJ_DAILY_RATE_MAX", "0.5") or 0.5), 0.05)
 _MONEYDJ_DAILY_RATE_MIN_SUCCESSES = 100
 _MONEYDJ_DAILY_RATE_MIN_SECONDS = 120.0
 _MONEYDJ_RATE_LOCK = threading.Lock()
@@ -2798,6 +2800,8 @@ def fetch_twse_prices(code, start_dt=None, end_dt=None):
 _MARKET_CLOSE_PRICE_CACHE_LOCK = threading.Lock()
 _MARKET_CLOSE_PRICE_CACHE = {}
 _MARKET_CLOSE_SEEN_CODE_CACHE = {}
+# 同一份全市場日行情回應順便存下的「代號→成交金額（元）」，供 API4 成交金額門檻使用。
+_MARKET_CLOSE_MONEY_CACHE = {}
 # 同一份全市場日行情回應順便存下的「代號→名稱」，供股票主檔使用。
 _MARKET_CLOSE_NAME_CACHE = {}
 _MARKET_CLOSE_DAY_LOCKS = {}
@@ -2924,6 +2928,12 @@ def _market_header_index(headers, kind):
             "securityname", "securitiesname", "stockname", "name",
         }
         contains = ("證券名稱", "股票名稱", "商品名稱")
+    elif kind == "money":
+        exact = {
+            "成交金額", "成交金額(元)", "成交值", "tradevalue", "trade_value",
+            "tradingmoney", "trading_money",
+        }
+        contains = ("成交金額",)
     else:
         exact = {
             "收盤價", "收盤", "收市價", "成交價", "close", "closingprice",
@@ -3280,6 +3290,66 @@ def _extract_market_close_prices_from_payload(
     return prices, seen_codes
 
 
+def _extract_market_turnover_from_payload(payload, expected_date=None, source_name=""):
+    """從 TWSE／TPEx 全市場日行情擷取「代號→成交金額（元）」；日期不符回空。"""
+    if not _market_payload_date_matches_request(
+        payload,
+        expected_date,
+        source_name=source_name,
+    ):
+        return {}
+
+    money = {}
+    visited = set()
+
+    def add_table(headers, rows):
+        if not isinstance(headers, list) or not isinstance(rows, list):
+            return
+        code_idx = _market_header_index(headers, "code")
+        money_idx = _market_header_index(headers, "money")
+        if code_idx is None or money_idx is None:
+            return
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or max(code_idx, money_idx) >= len(row):
+                continue
+            code = normalize_price_code(_clean_market_cell_text(row[code_idx]))
+            value = safe_price_float(_clean_market_cell_text(row[money_idx]))
+            if code:
+                money[code] = float(value) if value is not None else 0.0
+
+    def visit(obj):
+        if isinstance(obj, (dict, list)):
+            if id(obj) in visited:
+                return
+            visited.add(id(obj))
+        if isinstance(obj, dict):
+            if isinstance(obj.get("fields"), list) and isinstance(obj.get("aaData"), list):
+                add_table(obj.get("fields"), obj.get("aaData"))
+            elif isinstance(obj.get("aaData"), list):
+                # TPEx dailyQuotes 無 fields 的舊格式：0=代號、9=成交金額。
+                for row in obj.get("aaData", []):
+                    if not isinstance(row, (list, tuple)) or len(row) <= 9:
+                        continue
+                    code = normalize_price_code(_clean_market_cell_text(row[0]))
+                    value = safe_price_float(_clean_market_cell_text(row[9]))
+                    if code:
+                        money[code] = float(value) if value is not None else 0.0
+            for key, headers in obj.items():
+                match = re.fullmatch(r"fields(\d*)", str(key or ""), flags=re.IGNORECASE)
+                if match and isinstance(headers, list):
+                    add_table(headers, obj.get(f"data{match.group(1)}"))
+            for value in obj.values():
+                if isinstance(value, (dict, list)):
+                    visit(value)
+        elif isinstance(obj, list):
+            for value in obj:
+                if isinstance(value, (dict, list)):
+                    visit(value)
+
+    visit(payload)
+    return money
+
+
 def _market_close_day_lock(date_key):
     with _MARKET_CLOSE_DAY_LOCKS_GUARD:
         lock = _MARKET_CLOSE_DAY_LOCKS.get(date_key)
@@ -3383,7 +3453,13 @@ def _fetch_market_close_snapshot_for_date(target_date):
                         expected_date=target_key,
                         source_name=market_name,
                     )
-                    return market_name, market_prices, seen_codes, market_names
+                    # 同一份回應順便取「代號→成交金額」，供 API4 成交金額門檻使用。
+                    market_money = _extract_market_turnover_from_payload(
+                        payload,
+                        expected_date=target_key,
+                        source_name=market_name,
+                    )
+                    return market_name, market_prices, seen_codes, market_names, market_money
                 except Exception as exc:
                     if attempt >= max_attempts or not is_retryable(exc):
                         raise
@@ -3413,6 +3489,7 @@ def _fetch_market_close_snapshot_for_date(target_date):
         all_prices = {}
         all_seen_codes = set()
         all_names = {}
+        all_money = {}
         market_results = []
         successful_markets = 0
 
@@ -3421,10 +3498,11 @@ def _fetch_market_close_snapshot_for_date(target_date):
             for future in as_completed(futures):
                 market_name = futures[future]
                 try:
-                    market_name, market_prices, seen_codes, market_names = future.result()
+                    market_name, market_prices, seen_codes, market_names, market_money = future.result()
                     all_prices.update(market_prices)
                     all_seen_codes.update(seen_codes)
                     all_names.update(market_names)
+                    all_money.update(market_money)
                     market_results.append(
                         f"{market_name}:{len(market_prices):,}價/{len(seen_codes):,}檔"
                     )
@@ -3442,6 +3520,7 @@ def _fetch_market_close_snapshot_for_date(target_date):
             with _MARKET_CLOSE_PRICE_CACHE_LOCK:
                 _MARKET_CLOSE_PRICE_CACHE[target_key] = dict(all_prices)
                 _MARKET_CLOSE_SEEN_CODE_CACHE[target_key] = set(all_seen_codes)
+                _MARKET_CLOSE_MONEY_CACHE[target_key] = dict(all_money)
         # 名稱主檔即使只有單一市場成功也先留著，總比整份股票主檔空掉好。
         if all_names:
             with _MARKET_CLOSE_PRICE_CACHE_LOCK:
@@ -27181,11 +27260,13 @@ def _moneydj_trigger_throttle(api, kind, status, elapsed, retry_after=None):
     circuit_just_opened = False
     with _MONEYDJ_THROTTLE_LOCK:
         _MONEYDJ_SUCCESS_STREAK = 0
+        _MONEYDJ_THROTTLE_HITS += 1
+        # now 必須先取值再使用：舊版先用後取，遇到 429 就丟 UnboundLocalError，
+        # 冷卻、降速、熔斷全部失效（2026/12/05 實測：0.69 req/s 連撞 9,925 次 429）。
+        now = time.monotonic()
         if _MONEYDJ_DAILY_PROBE_ACTIVE:
             _MONEYDJ_DAILY_RATE_SUCCESSES = 0
             _MONEYDJ_DAILY_RATE_SINCE = now
-        _MONEYDJ_THROTTLE_HITS += 1
-        now = time.monotonic()
 
         # 仍在冷卻窗內，或距離上次升級還不到最小間隔 ── 同一個事件的回聲。
         duplicate = (
@@ -27278,7 +27359,7 @@ def _moneydj_start_daily_rate_test():
     global _MONEYDJ_RATE_TOKENS, _MONEYDJ_RATE_UPDATED
 
     with _MONEYDJ_RATE_LOCK:
-        _MONEYDJ_RATE_PER_SECOND = min(_MONEYDJ_RATE_PER_SECOND, 0.60)
+        _MONEYDJ_RATE_PER_SECOND = min(_MONEYDJ_RATE_PER_SECOND, _MONEYDJ_DAILY_RATE_MAX)
         _MONEYDJ_RATE_RUN_START = _MONEYDJ_RATE_PER_SECOND
         _MONEYDJ_RATE_MIN_SEEN = min(_MONEYDJ_RATE_MIN_SEEN, _MONEYDJ_RATE_PER_SECOND)
         _MONEYDJ_RATE_TOKENS = 0.0
@@ -28315,6 +28396,46 @@ MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE = max(
 )
 
 
+# API4 成交金額門檻（元）：目標日官方成交金額低於此值的權證不掃。
+# 為了在 MoneyDJ 限額內縮短每天的抓取量。2026/12/03 實測：
+#   門檻 5 萬 → 有成交 18,975 檔只需掃 8,872 檔（少 53%），仍涵蓋全市場 94% 成交金額。
+# A 類事件不受影響：單一分點單檔買進 ≥100 萬，該權證成交金額必然 ≥100 萬。
+# 代價：B／C／D 加總與每日賣出明細會少掉門檻以下權證的小額交易。
+# 設 0 關閉（回到只排除無成交）。官方行情沒列到成交金額的權證一律照掃。
+MONEYDJ_PRESCAN_MIN_TURNOVER = max(
+    float(os.getenv("MONEYDJ_PRESCAN_MIN_TURNOVER", "50000") or 0),
+    0.0,
+)
+
+
+def _moneydj_apply_turnover_threshold(keep, target_key):
+    """從「有成交」清單再排除成交金額低於門檻的權證。"""
+    if MONEYDJ_PRESCAN_MIN_TURNOVER <= 0 or not keep:
+        return keep
+    with _MARKET_CLOSE_PRICE_CACHE_LOCK:
+        money_map = dict(_MARKET_CLOSE_MONEY_CACHE.get(target_key) or {})
+    if not money_map:
+        print(f"  ℹ️ API4 成交金額門檻未啟用：{target_key} 官方行情沒有成交金額欄位，照舊掃描。")
+        return keep
+
+    normalized = {_normalize_warrant_code_for_identity(code): value for code, value in money_map.items()}
+    kept, dropped = [], 0
+    for warrant in keep:
+        code = _normalize_warrant_code_for_identity(warrant.get("代號", ""))
+        value = normalized.get(code)
+        if value is not None and value < MONEYDJ_PRESCAN_MIN_TURNOVER:
+            dropped += 1
+        else:
+            kept.append(warrant)
+    if dropped:
+        print(
+            f"  💰 API4 成交金額門檻 {MONEYDJ_PRESCAN_MIN_TURNOVER / 10000:g} 萬："
+            f"有成交 {len(keep):,} 檔 → 照掃 {len(kept):,} 檔｜低於門檻免掃 {dropped:,} 檔"
+        )
+        count_event("API4 成交金額門檻免掃權證", dropped)
+    return kept
+
+
 def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
     """回傳實際要掃描的權證清單；條件不足或抽樣發現例外時回傳原清單。"""
     target_key = target_dt.strftime("%Y/%m/%d")
@@ -28337,7 +28458,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
         else:
             keep.append(warrant)
     if not skipped:
-        return scan_warrants
+        return _moneydj_apply_turnover_threshold(scan_warrants, target_key)
 
     # 分段執行時，同一個目標日的抽查只需要通過一次，不必每輪重抽 300 檔。
     audit_marker = os.path.join(
@@ -28349,7 +28470,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
             f"｜目標日有成交 {len(keep):,} 檔照掃｜無成交 {len(skipped):,} 檔免掃"
         )
         count_event("API4 成交預篩免掃權證", len(skipped))
-        return keep
+        return _moneydj_apply_turnover_threshold(keep, target_key)
 
     sample_size = min(MONEYDJ_PRESCAN_UNTRADED_AUDIT_SAMPLE, len(skipped))
     sample = random.Random(target_dt.toordinal()).sample(skipped, sample_size) if sample_size else []
@@ -28381,7 +28502,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
     # 被限流熔斷：本輪本來就無法繼續抓，不要退回 5 萬檔全市場掃描；
     # 回傳有成交清單只是讓本輪快速收尾，下次執行會重新抽查。
     if _MONEYDJ_CIRCUIT_OPEN:
-        return keep
+        return _moneydj_apply_turnover_threshold(keep, target_key)
 
     # 抽查本身大多失敗時沒有任何證據，不可據此免掃；正常情況失敗率約 4%
     # （MoneyDJ 未收錄的指數／商品型權證）。
@@ -28413,7 +28534,7 @@ def _moneydj_prescan_traded_only_filter(scan_warrants, target_dt, scan_one):
                 )
         except Exception:
             pass
-    return keep
+    return _moneydj_apply_turnover_threshold(keep, target_key)
 
 
 # API4 預篩斷點續跑：
