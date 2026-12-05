@@ -4,11 +4,11 @@
 新制金額強度分類：同一分點 + 同一標的 + 同一天為 1 筆事件。
 進入條件：該事件內至少 1 檔權證單日買進金額 >= 100萬。
 分類依據：同一分點 + 同一標的 + 同一天的所有權證買進金額合計。
-A：單日累積買進金額 100–159萬
-B：單日累積買進金額 160–249萬
-C：單日累積買進金額 250–499萬
-D：單日累積買進金額 500–999萬
-E：單日累積買進金額 >= 1000萬
+A：單日淨買超金額 100–159萬
+B：單日淨買超金額 160–249萬
+C：單日淨買超金額 250–499萬
+D：單日淨買超金額 500–999萬
+E：單日淨買超金額 >= 1000萬
 
 事件規則：同一分點 + 同一標的 + 同一天只會產生 A / B / C / D / E 其中一類；不同分點交易同一標的互不排除。每次符合條件的事件各自成一筆，後續賣出依剩餘股數 FIFO 扣減；金額僅用於成本與損益。
 
@@ -206,8 +206,7 @@ _WARRANT_INTERVAL_INDEX = {}
 
 # 新制金額強度分類：
 # 事件單位為「同一分點 + 同一標的 + 同一天」。
-# 進入條件為事件內至少一檔權證單日買進金額 >= AMOUNT_THRESH；
-# 分類依據為同標的單日累積買進金額。
+# 進入條件與分級皆使用同日、同分點、同標的所有權證的淨買超金額。
 AMOUNT_CLASS_SPECS = [
     ("A", "基礎買超", 1_000_000, 1_600_000),
     ("B", "明顯買超", 1_600_000, 2_500_000),
@@ -8028,7 +8027,7 @@ def sort_abcde_result_values(title, values):
             -date_ordinal,
             normalize_stock_name_text(record.get("分點", "")),
             underlying,
-            -_abcde_result_sort_amount(record.get("單日累積買進金額", 0)),
+            -_abcde_result_sort_amount(record.get("買超金額") or record.get("單日累積買進金額", 0)),
             str(record.get("事件類型", "") or ""),
         )
 
@@ -9826,12 +9825,13 @@ def sort_abcde_worksheet_rows(ws, title, values=None):
     headers = [str(header).strip() for header in values[0]]
     while headers and headers[-1] == "":
         headers.pop()
+    amount_header = "買超金額" if "買超金額" in headers else "單日累積買進金額"
     required_headers = {
         "資料範圍",
         "事件日",
         "分點",
         "標的股",
-        "單日累積買進金額",
+        amount_header,
     }
     if not required_headers.issubset(headers):
         print(
@@ -9871,7 +9871,7 @@ def sort_abcde_worksheet_rows(ws, title, values=None):
         ("事件日", "DESCENDING"),
         ("分點", "ASCENDING"),
         ("標的股", "ASCENDING"),
-        ("單日累積買進金額", "DESCENDING"),
+        (amount_header, "DESCENDING"),
     ]
     request = {
         "sortRange": {
@@ -10721,6 +10721,7 @@ def upload_excel_to_google_sheet(
     refresh_date=None,
     top15_refresh_pairs=None,
     workbook=None,
+    net_refresh_date=None,
 ):
     """
     Google Sheet 同步規則：
@@ -11003,8 +11004,11 @@ def upload_excel_to_google_sheet(
 
         # 最高優先級安全門：既有 Google Sheet 一律不 clear、不 delete_rows、不 resize 縮小。
         # 簡單資料表僅插入尚未存在的唯一鍵；版面型工作表保持原狀。
+        daily_result_refresh_date = net_refresh_date
+        if GSHEET_DAILY_SNAPSHOT_REPLACE and (title != "每日賣出明細" or not net_refresh_date):
+            daily_result_refresh_date = refresh_date
         daily_snapshot = WORKFLOW_MODE == "daily" and (
-            (GSHEET_DAILY_SNAPSHOT_REPLACE and is_daily_date_replace_sheet(title))
+            (daily_result_refresh_date and is_daily_date_replace_sheet(title))
             or (GSHEET_TOP15_SNAPSHOT_REPLACE and is_top15_snapshot_replace_sheet(title))
         )
         if GSHEET_PRESERVE_ALL_HISTORY and not created and not daily_snapshot:
@@ -11078,7 +11082,7 @@ def upload_excel_to_google_sheet(
                 gws,
                 title,
                 raw_values,
-                refresh_date,
+                daily_result_refresh_date or refresh_date,
                 data_scope=current_scope,
                 extra_scope_values=selected_values,
             )
@@ -15546,7 +15550,7 @@ def make_broker_warrant_key(broker_code, warrant_code):
 
 def classify_amount_class(total_amount):
     """
-    依同標的單日累積買進金額回傳 A / B / C / D / E 分類。
+    依同一分點同標的單日淨買超金額回傳 A / B / C / D / E 分類。
     """
     try:
         total_amount = int(total_amount or 0)
@@ -15592,13 +15596,8 @@ def build_amount_class_events(daily_records, item_map):
     新制 A/B/C/D/E 金額強度分類。
 
     事件單位：同一分點 + 同一標的 + 同一天。
-    進入條件：該事件內至少一檔權證單日買進金額 >= AMOUNT_THRESH。
-    分類依據：同一分點 + 同一標的 + 同一天的所有權證買進金額合計。
-
-    注意：
-    1. 這裡使用「買進金額」而不是「買超金額」，避免同日賣出把實際買入力道扣掉。
-    2. 單筆 100 萬負責過濾小單；單日累積金額負責判斷資金強度。
-    3. 同一天同分點同標的若買多檔權證，只會合併成一筆事件，不會拆成多筆分類。
+    進入條件與分級採用整組買進金額減賣出金額。
+    FIFO 以符合事件的實際買進金額和股數建立權證批次。
     """
     events = []
 
@@ -15622,11 +15621,6 @@ def build_amount_class_events(daily_records, item_map):
         )
 
     df = pd.DataFrame(normalized_daily_records)
-
-    if df.empty:
-        return {code: [] for code in AMOUNT_CLASS_CODES}
-
-    df = df[(df["買進金額"] > 0) & (df["買進股數"] > 0)].copy()
 
     if df.empty:
         return {code: [] for code in AMOUNT_CLASS_CODES}
@@ -15663,31 +15657,23 @@ def build_amount_class_events(daily_records, item_map):
     _label_to_code, code_to_label = configured_broker_pair_maps_for_scope("all")
     group_cols = ["_券商代號鍵", "_標的股鍵", "_日期鍵"]
 
-    # 【效能】資格預篩：與迴圈第一道判斷完全相同的定義——
-    # 「同分點×同標的×同一天」內，各權證買進金額合計的最大值 < AMOUNT_THRESH 就不成立事件。
-    # 舊版對每一組（數十萬組）都跑一次 pandas groupby 才發現不合格，約 9 分鐘；
-    # 這裡一次向量化算完，只把可能成立的組（數千組）交給下面原本的逐組邏輯。
-    # 過濾只刪除整組，不改變保留組的列內容與出現順序，因此事件結果與順序不變。
-    per_warrant_buy = df.groupby(
-        group_cols + ["權證代號"], dropna=False, sort=False
-    )["買進金額"].transform("sum")
-    group_max_buy = per_warrant_buy.groupby(
-        [df[column] for column in group_cols], dropna=False, sort=False
-    ).transform("max")
-    df = df[group_max_buy >= AMOUNT_THRESH]
+    # 先對全組抵銷，賣出專列也必須參與金額計算。
+    df["_淨金額"] = df["買進金額"] - df["賣出金額"]
+    net_amount_by_row = df.groupby(group_cols, dropna=False, sort=False)["_淨金額"].transform("sum")
+    df = df[net_amount_by_row >= AMOUNT_THRESH]
     if df.empty:
         return {code: [] for code in AMOUNT_CLASS_CODES}
 
     for key, g in df.groupby(group_cols, dropna=False, sort=False):
         broker_code_key, underlying_code, date = key
-        # 先做便宜的資格判斷，不合格組不必解析名称或建立 lot。
-        warrant_rows = g.groupby("權證代號", as_index=False, dropna=False).agg({
+        net_amount = int(g["_淨金額"].sum())
+        net_shares = int(g["買進股數"].sum() - g["賣出股數"].sum())
+        buys = g[(g["買進金額"] > 0) & (g["買進股數"] > 0)]
+        warrant_rows = buys.groupby("權證代號", as_index=False, dropna=False).agg({
             "權證名稱": preferred_group_text,
             "買進金額": "sum",
             "買進股數": "sum",
         })
-        if warrant_rows["買進金額"].max() < AMOUNT_THRESH:
-            continue
         canonical_broker = code_to_label.get(broker_code_key)
         if canonical_broker:
             broker_label, broker_code = canonical_broker
@@ -15741,18 +15727,10 @@ def build_amount_class_events(daily_records, item_map):
         if not lots:
             continue
 
-        # 最低進入條件：同日同分點同標的內，至少有一檔權證單筆買進金額 >= 100 萬。
-        if max_single_amount < AMOUNT_THRESH:
-            continue
-
         total_amount = int(sum(lot["金額"] for lot in lots))
-        total_shares = int(sum(lot["股數"] for lot in lots))
         warrant_count = len(set(normalize_warrant_code_for_unique(lot["權證代號"]) for lot in lots))
 
-        if total_amount < AMOUNT_THRESH or total_shares <= 0:
-            continue
-
-        event_code, event_label = classify_amount_class(total_amount)
+        event_code, event_label = classify_amount_class(net_amount)
 
         if not event_code:
             continue
@@ -15776,9 +15754,9 @@ def build_amount_class_events(daily_records, item_map):
             "最大單筆金額": max_single_amount,
             "最大單筆權證": max_single_warrant,
             "單日累積買進金額": total_amount,
-            "買超金額": total_amount,
-            "買超股數": total_shares,
-            "買超張數": total_shares // 1000,
+            "買超金額": net_amount,
+            "買超股數": net_shares,
+            "買超張數": abs(net_shares) // 1000 * (-1 if net_shares < 0 else 1),
             "lots": lots,
         }
 
@@ -20991,7 +20969,7 @@ def write_group_sheet(wb, sheet_name, events, price_cache, is_c=False):
             "起始日", "結束日", "標的股股價", "5MA", "20MA",
             "涵蓋權證數", "權證清單",
             "最大單筆金額", "最大單筆權證",
-            "單日累積買進金額", "買超張數",
+            "買超金額", "買超張數",
             "減碼日", "減碼賣出金額", "減碼獲利%",
             "出清日", "出清賣出金額", "出清獲利%",
             "持有天數",
@@ -21004,7 +20982,7 @@ def write_group_sheet(wb, sheet_name, events, price_cache, is_c=False):
             "事件日", "標的股股價", "5MA", "20MA",
             "涵蓋權證數", "權證清單",
             "最大單筆金額", "最大單筆權證",
-            "單日累積買進金額", "買超張數",
+            "買超金額", "買超張數",
             "減碼日", "減碼賣出金額", "減碼獲利%",
             "出清日", "出清賣出金額", "出清獲利%",
             "持有天數",
@@ -21024,7 +21002,7 @@ def write_group_sheet(wb, sheet_name, events, price_cache, is_c=False):
             -((parse_date(x.get(sort_date_field) or x.get("事件日") or x.get("起始日")) or datetime.min).toordinal()),
             str(x.get("分點", "")),
             str(x.get("標的股", "")),
-            -_safe_stat_amount(x.get("單日累積買進金額", x.get("買超金額", 0))),
+            -_safe_stat_amount(x.get("買超金額", 0)),
         )
     )
 
@@ -21051,7 +21029,7 @@ def write_group_sheet(wb, sheet_name, events, price_cache, is_c=False):
                 ev["權證清單"],
                 fmt_amount(ev.get("最大單筆金額")),
                 ev.get("最大單筆權證", "-"),
-                fmt_amount(ev.get("單日累積買進金額", ev.get("買超金額"))),
+                fmt_amount(ev.get("買超金額")),
                 ev["買超張數"],
                 ev["減碼日"] or "-",
                 fmt_amount(ev["減碼賣出金額"]),
@@ -21078,7 +21056,7 @@ def write_group_sheet(wb, sheet_name, events, price_cache, is_c=False):
                 ev["權證清單"],
                 fmt_amount(ev.get("最大單筆金額")),
                 ev.get("最大單筆權證", "-"),
-                fmt_amount(ev.get("單日累積買進金額", ev.get("買超金額"))),
+                fmt_amount(ev.get("買超金額")),
                 ev["買超張數"],
                 ev["減碼日"] or "-",
                 fmt_amount(ev["減碼賣出金額"]),
@@ -21752,23 +21730,71 @@ def _daily_sell_fifo_return_map_for_item(item):
 
     return out
 
-def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_events, e_events=None):
+def _daily_net_trade_key(record):
+    return (
+        normalize_broker_code_for_compare(record.get("券商代號", "")),
+        normalize_underlying_code_for_group(record.get("標的股", ""))
+        or normalize_security_code_text(record.get("標的股", "")),
+        normalize_date_str(record.get("日期", "")),
+    )
+
+
+def daily_net_sell_groups(daily_records, report_date, cutoff_date):
+    """從所有原始買賣彙總標的淨額，保留最近賣出明細需要的負值群組。"""
+    grouped = {}
+    for record in daily_records:
+        date_key = normalize_date_str(record.get("日期", ""))
+        if not cutoff_date <= date_key <= report_date:
+            continue
+        repaired, _changed = repair_result_record_security_identity(record)
+        key = _daily_net_trade_key(repaired)
+        if not all(key):
+            continue
+        totals = grouped.setdefault(key, [0, 0, 0])
+        totals[0] += int(repaired["買進金額"])
+        totals[1] += int(repaired["賣出金額"])
+        totals[2] += int(repaired["賣出股數"]) - int(repaired["買進股數"])
+    return {key: totals for key, totals in grouped.items() if totals[1] > totals[0]}
+
+
+def collapse_daily_nets_to_sell_rows(sale_rows, net_sell_groups):
+    sale_groups = {}
+    for row in sale_rows:
+        key = _daily_net_trade_key(row)
+        if key in net_sell_groups:
+            sale_groups.setdefault(key, []).append(row)
+
+    result = []
+    for key, rows in sale_groups.items():
+        buy_amount, sell_amount, net_sell_shares = net_sell_groups[key]
+        representative = max(rows, key=lambda row: (bool(row.get("事件日")), row["賣出金額"]))
+        net_sell_amount = sell_amount - buy_amount
+        net_shares = max(net_sell_shares, 0)
+        row = dict(representative, 賣出金額=net_sell_amount, 賣出股數=net_shares, 賣出張數=net_shares // 1000)
+        if len(rows) != 1 or buy_amount or net_sell_amount != representative["賣出金額"]:
+            row.update({
+                "狀態": "賣超", "賣出均價": "", "報酬率": "-", "賣出成本": "", "賣出損益": "",
+                "歷史買進張數": "", "歷史買進股數": "", "歷史買進金額": "", "歷史平均成本": "",
+                "成本狀態": "同日標的淨額",
+            })
+            if not buy_amount and sum(entry["賣出金額"] for entry in rows) == sell_amount:
+                costs = [top15_safe_float(entry.get("賣出成本"), 0.0) for entry in rows]
+                if all(cost > 0 and entry.get("成本狀態") != "部分成本不足" for cost, entry in zip(costs, rows)):
+                    cost = sum(costs)
+                    profit = sell_amount - cost
+                    row.update({
+                        "賣出成本": cost, "賣出損益": profit,
+                        "報酬率": _fmt_daily_sell_return_pct(profit / cost * 100),
+                        "成本狀態": "各權證成本合計",
+                    })
+        result.append(row)
+    return result
+
+
+def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_events, e_events=None, *, net_sell_groups=None):
     """
-    新增「每日賣出明細」工作表。
-
-    速度修正：
-    只輸出最近 SELL_DETAIL_DAYS 天的賣出明細，避免每次把 250 天全歷史賣出資料整張寫入 Google Sheet。
-    原始歷史快取與 A/B/C/D/E、近兩月排行、券商查詢仍照舊使用完整 items，不受影響。
-
-    重要修正：
-    1. 今日賣超圖片不應再用 A/B/C/D/E 工作表的「減碼日 / 出清日」去反推賣出金額。
-       A 類如果只賣 1 張，不能用「減碼均價 × 原始買進張數」估算，否則會把金額放大。
-    2. 本表直接使用原始分點歷史資料 item["df"] 的「賣出股數 / 賣出金額」，
-       因此會與官方分點資料一致。
-    3. B / C / D 事件中的其中一檔權證若發生賣出，也會被列出，不會被群組事件的
-       第一個減碼日 / 出清日限制而漏掉。
-    4. 賣出報酬率不再只依賴 A/B/C/D/E 事件；未歸類權證會回到同分點 + 同權證歷史買進資料，
-       用 FIFO 成本估算賣出損益與報酬率。
+    建立每日賣出明細，每日每分點每標的只列一筆淨賣超金額。
+    逐檔實際成交仍供 FIFO 取得賣出成本與事件來源。
     """
     ws = wb.create_sheet("每日賣出明細")
 
@@ -21805,6 +21831,10 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
     report_dt = parse_date(_PRICE_PLAN_MAX_PUBLISHED_DATE) or datetime.today()
     cutoff_dt = report_dt - timedelta(days=max(SELL_DETAIL_DAYS - 1, 0))
     cutoff_dt = datetime(cutoff_dt.year, cutoff_dt.month, cutoff_dt.day)
+    if net_sell_groups is None:
+        net_sell_groups = daily_net_sell_groups(
+            build_daily_records(items), normalize_date_str(report_dt), normalize_date_str(cutoff_dt),
+        )
 
     for item in items:
         df = item.get("df", pd.DataFrame())
@@ -21812,18 +21842,13 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
         if df is None or df.empty:
             continue
 
-        # 【效能】本表只輸出 cutoff 之後、有賣出股數與賣出金額的列。
-        # 近 N 日沒有這種列的組合（絕大多數）不會產生任何輸出，
-        # 不必複製 df、也不必替它重跑整段 FIFO（舊版 15 萬組全部重算，約 8 分鐘）。
-        # 判斷條件與下方迴圈完全相同；int() 的轉換也相同，異常值照樣會在這裡拋錯。
-        if {"日期", "賣出股數", "賣出金額"}.issubset(df.columns) and not any(
-            int(sell_s or 0) > 0
-            and int(sell_a or 0) > 0
+        # 只對輸出窗口內有實際賣出金額的權證重算 FIFO。
+        if {"日期", "賣出金額"}.issubset(df.columns) and not any(
+            int(sell_a or 0) > 0
             and (trade_dt := parse_date(normalize_date_str(date_value))) is not None
-            and trade_dt >= cutoff_dt
-            for date_value, sell_s, sell_a in zip(
+            and cutoff_dt <= trade_dt <= report_dt
+            for date_value, sell_a in zip(
                 df["日期"].tolist(),
-                df["賣出股數"].tolist(),
                 df["賣出金額"].tolist(),
             )
         ):
@@ -21844,9 +21869,9 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
             sell_a = int(row_dict.get("賣出金額", 0) or 0)
 
             before_position = position
-            within_sell_detail_range = trade_dt is not None and trade_dt >= cutoff_dt
+            within_sell_detail_range = trade_dt is not None and cutoff_dt <= trade_dt <= report_dt
 
-            if within_sell_detail_range and sell_s > 0 and sell_a > 0:
+            if within_sell_detail_range and sell_a > 0:
                 if before_position > 0 and sell_s >= before_position:
                     status = "出清"
                 elif before_position > 0:
@@ -21877,7 +21902,7 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
                 sell_return = sell_return_map.get(date, {})
                 hist_buy_qty = top15_safe_float(sell_return.get("歷史買進股數", 0), 0.0)
 
-                rows.append({
+                sale_row = {
                     "日期": date,
                     "分點": item.get("broker_label", ""),
                     "分點名稱": item.get("broker_name", ""),
@@ -21902,7 +21927,9 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
                     "成本狀態": sell_return.get("成本狀態", "缺歷史買進成本"),
                     "事件日": source.get("事件日", ""),
                     "事件來源": source.get("事件來源", ""),
-                })
+                }
+                sale_row, _changed = repair_result_record_security_identity(sale_row)
+                rows.append(sale_row)
 
             # 權證不可當沖：同日賣出先扣舊庫存，再把當日買進加入庫存。
             if sell_s > 0:
@@ -21912,7 +21939,7 @@ def write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_eve
                 position += buy_s
 
     rows = sorted(
-        rows,
+        collapse_daily_nets_to_sell_rows(rows, net_sell_groups),
         key=lambda r: (
             -((parse_date(r.get("日期")) or datetime.min).toordinal()),
             str(r.get("分點", "")),
@@ -25381,7 +25408,9 @@ def write_7d_warrant_consensus_top15_sheet(wb, rows):
 
     ws.freeze_panes = f"A{(first_header_row or 1) + 1}"
 
-def build_excel(a_events, b_events, c_events, d_events, e_events, item_map, price_cache, items, output_path, top15_detail_rows=None, top15_consensus_rows=None, warrant_consensus_7d_rows=None, broker_10d_detail_rows=None, broker_10d_winrate_rank_rows=None):
+def build_excel(a_events, b_events, c_events, d_events, e_events, item_map, price_cache, items, output_path,
+                top15_detail_rows=None, top15_consensus_rows=None, warrant_consensus_7d_rows=None,
+                broker_10d_detail_rows=None, broker_10d_winrate_rank_rows=None, *, net_sell_groups=None):
     if workflow_is_repair():
         print("【Step 5】完整修補模式：建立完整結果工作簿...")
     else:
@@ -25397,7 +25426,9 @@ def build_excel(a_events, b_events, c_events, d_events, e_events, item_map, pric
     write_group_sheet(wb, "C_強勢買超", c_events, price_cache, is_c=False)
     write_group_sheet(wb, "D_大額布局", d_events, price_cache, is_c=False)
     write_group_sheet(wb, "E_超大額布局", e_events, price_cache, is_c=False)
-    write_daily_sell_detail_sheet(wb, items, a_events, b_events, c_events, d_events, e_events)
+    write_daily_sell_detail_sheet(
+        wb, items, a_events, b_events, c_events, d_events, e_events, net_sell_groups=net_sell_groups,
+    )
     write_top15_consensus_cache_sheet(wb, top15_consensus_rows or [])
     write_top15_position_detail_sheet(wb, top15_detail_rows or [])
 
@@ -25541,6 +25572,8 @@ def build_selected_scope_excel(
     top15_detail_rows=None,
     top15_consensus_rows=None,
     return_workbook=False,
+    *,
+    net_sell_groups=None,
 ):
     """只建立每日流程需要的 8 張精選五分點結果表；資料全部來自同次完整追蹤分點結果。"""
     a_events, b_events, c_events, d_events, e_events = selected_events
@@ -25552,7 +25585,9 @@ def build_selected_scope_excel(
     write_group_sheet(wb, "C_強勢買超", c_events, price_cache, is_c=False)
     write_group_sheet(wb, "D_大額布局", d_events, price_cache, is_c=False)
     write_group_sheet(wb, "E_超大額布局", e_events, price_cache, is_c=False)
-    write_daily_sell_detail_sheet(wb, selected_items, a_events, b_events, c_events, d_events, e_events)
+    write_daily_sell_detail_sheet(
+        wb, selected_items, a_events, b_events, c_events, d_events, e_events, net_sell_groups=net_sell_groups,
+    )
     write_top15_consensus_cache_sheet(wb, top15_consensus_rows or [])
     write_top15_position_detail_sheet(wb, top15_detail_rows or [])
     apply_global_amount_comma_format(wb)
@@ -31021,7 +31056,7 @@ def _main_impl():
     else:
         print("資料來源：daily=完整歷史快取＋MoneyDJ 目標交易日 API4／API5＋官方權證／行情來源")
     print("權證母體：TWSE／TPEx 官方權證基本資料＋ISIN 一覽表")
-    print("新制分類：同一分點 × 同一標的 × 同一天 = 1 筆事件")
+    print("淨買賣超：同日同分點同標的的權證先合計買進減賣出，再依淨額方向輸出一筆。")
     print(f"程式版本：{PROGRAM_BUILD_ID}")
     print(f"工作流模式：WORKFLOW_MODE={WORKFLOW_MODE}｜RUN_MODE={RUN_MODE}")
     if WORKFLOW_MODE == "daily" and not use_finmind:
@@ -31743,6 +31778,8 @@ def _main_impl():
     record_stage_seconds("Step4 repair 延伸報表（7/14/21日＋近10日）", time.perf_counter() - _stage_t)
 
     _stage_t = time.perf_counter()
+    sell_detail_cutoff = parse_date(target_date) - timedelta(days=max(SELL_DETAIL_DAYS - 1, 0))
+    net_sell_groups = daily_net_sell_groups(daily_records, normalize_date_str(target_date), normalize_date_str(sell_detail_cutoff))
     main_workbook = build_excel(
         a_events, b_events, c_events, d_events, e_events,
         item_map, price_cache, items, output_path,
@@ -31750,6 +31787,7 @@ def _main_impl():
         warrant_consensus_7d_rows=warrant_consensus_7d_rows,
         broker_10d_detail_rows=broker_10d_detail_rows,
         broker_10d_winrate_rank_rows=broker_10d_winrate_rank_rows,
+        net_sell_groups=net_sell_groups,
     )
     record_stage_seconds("Step5 建立 Excel", time.perf_counter() - _stage_t)
 
@@ -31760,6 +31798,7 @@ def _main_impl():
             selected_items, selected_events, selected_item_map, price_cache,
             selected_output_path, selected_top15_detail_rows, selected_top15_consensus_rows,
             return_workbook=True,
+            net_sell_groups=net_sell_groups,
         )
         extra_scope_values = read_excel_values_by_title(
             selected_output_path,
@@ -31830,6 +31869,7 @@ def _main_impl():
         refresh_date=sheet_refresh_dates,
         top15_refresh_pairs=top15_refresh_pairs,
         workbook=main_workbook,
+        net_refresh_date=normalize_date_str(target_date) if not degraded_mode else None,
     )
     record_stage_seconds("Step6 同步 Google Sheet", time.perf_counter() - _stage_t)
 
