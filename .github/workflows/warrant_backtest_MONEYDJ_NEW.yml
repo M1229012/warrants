@@ -32,6 +32,18 @@ on:
         default: false
         type: boolean
 
+      auto_continue:
+        description: "限額內分段未完成時，自動觸發下一輪接續（不用手動重跑）"
+        required: false
+        default: true
+        type: boolean
+
+      chain_depth:
+        description: "自動接續的第幾輪（程式自動帶入，手動執行請保持 0）"
+        required: false
+        default: "0"
+        type: string
+
   # 測試期間停用排程，只保留 workflow_dispatch。
 
 
@@ -161,6 +173,10 @@ jobs:
       # 正式測速：跑順了自動加速（每 100 筆成功且滿 2 分鐘 ×1.15），這裡是上限。
       # 12/05 實測 0.69 會被 429，0.30 可連跑數小時。設 MONEYDJ_AUTO_SPEED_TEST: "0" 可關閉測速。
       MONEYDJ_DAILY_RATE_MAX: "0.5"
+      # 分段未完成時自動接續下一輪：最多連續幾輪（防止長期封鎖時無限空轉），
+      # 以及被 429 熔斷後要等幾分鐘才觸發下一輪（時間預算用完則立即接續）。
+      MONEYDJ_AUTO_CONTINUE_MAX: "12"
+      MONEYDJ_AUTO_CONTINUE_WAIT_AFTER_429: "30"
       MONEYDJ_RATE_AFTER_429_FACTOR: "0.6"
       MONEYDJ_RATE_PROBE_UP_FACTOR: "1.2"
       MONEYDJ_RATE_PROBE_MIN_SUCCESSES: "1000"
@@ -461,11 +477,17 @@ jobs:
           # 退出碼 3＝限額內分段執行的其中一段：進度已存斷點，不是錯誤。
           set +e
           # -u：輸出不緩衝，log 才會即時出現在網頁／手機上。
-          python -u "$SCRIPT_PATH"
-          rc=$?
+          # tee 另存一份 log，供下方判斷本輪是「時間到」還是「被 429 熔斷」。
+          python -u "$SCRIPT_PATH" 2>&1 | tee output/moneydj_run.log
+          rc=${PIPESTATUS[0]}
           set -e
           if [[ $rc -eq 3 ]]; then
             echo "MONEYDJ_PARTIAL=1" >> "$GITHUB_ENV"
+            if grep -q "HTTP 429，已熔斷" output/moneydj_run.log; then
+              echo "MONEYDJ_PARTIAL_REASON=429" >> "$GITHUB_ENV"
+            else
+              echo "MONEYDJ_PARTIAL_REASON=budget" >> "$GITHUB_ENV"
+            fi
             echo "::notice::MoneyDJ 限額內分段執行：本次只完成部分抓取，進度已存檔，下次執行會接續。"
             exit 0
           fi
@@ -529,6 +551,7 @@ jobs:
           path: |
             warrant_cache/moneydj_request_failures_*.jsonl
             warrant_cache/prescan_failed_codes.csv
+            output/moneydj_run.log
           if-no-files-found: ignore
           retention-days: 14
 
@@ -557,3 +580,55 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --ref "$GITHUB_REF_NAME" \
             -f run_plan="完整修補模式"
+
+      # 限額內分段未完成（退出碼 3）→ 自動觸發下一輪接續，不必手動重跑。
+      # 下一輪受上方 concurrency 限制，會排隊到本輪完全結束（含快取存檔）才開始，
+      # 因此一定讀得到本輪剛存的斷點。
+      # 安全機制：
+      #   1. 最多接續 MONEYDJ_AUTO_CONTINUE_MAX 輪，避免 MoneyDJ 長期封鎖時無限空轉。
+      #   2. 本輪若是被 429 熔斷，先等 MONEYDJ_AUTO_CONTINUE_WAIT_AFTER_429 分鐘再觸發，
+      #      讓對方的限流窗口過去；時間預算用完則立即接續。
+      #   3. 輸入 auto_continue 取消勾選即可關閉。
+      - name: Auto continue partial run
+        if: >-
+          success()
+          && github.event_name == 'workflow_dispatch'
+          && env.MONEYDJ_PARTIAL == '1'
+          && github.event.inputs.auto_continue != 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_PLAN: ${{ github.event.inputs.run_plan }}
+          IN_TARGET: ${{ github.event.inputs.target_date }}
+          IN_TODAY_FIRST: ${{ github.event.inputs.today_first }}
+          IN_CHAIN_REPAIR: ${{ github.event.inputs.chain_repair }}
+          IN_DEPTH: ${{ github.event.inputs.chain_depth }}
+        shell: bash
+        run: |
+          MAX_ROUNDS="${MONEYDJ_AUTO_CONTINUE_MAX:-12}"
+          WAIT_MIN="${MONEYDJ_AUTO_CONTINUE_WAIT_AFTER_429:-30}"
+          DEPTH="${IN_DEPTH:-0}"
+          [[ "$DEPTH" =~ ^[0-9]+$ ]] || DEPTH=0
+          NEXT=$((DEPTH + 1))
+
+          if (( NEXT > MAX_ROUNDS )); then
+            echo "::warning::已自動接續 ${DEPTH} 輪（上限 ${MAX_ROUNDS}），停止自動接續；請檢查 log 後手動重跑。"
+            exit 0
+          fi
+
+          if [[ "${MONEYDJ_PARTIAL_REASON:-budget}" == "429" ]]; then
+            echo "本輪被 MoneyDJ 429 熔斷，等待 ${WAIT_MIN} 分鐘讓限流窗口過去再接續…"
+            sleep $(( WAIT_MIN * 60 ))
+          fi
+
+          WORKFLOW_FILE="$(basename "${GITHUB_WORKFLOW_REF%@*}")"
+          echo "分段未完成，自動觸發第 ${NEXT}/${MAX_ROUNDS} 輪接續：$WORKFLOW_FILE @ $GITHUB_REF_NAME"
+          gh workflow run "$WORKFLOW_FILE" \
+            --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" \
+            -f run_plan="${IN_PLAN:-每日自動流程}" \
+            -f target_date="${IN_TARGET:-}" \
+            -f today_first="${IN_TODAY_FIRST:-false}" \
+            -f chain_repair="${IN_CHAIN_REPAIR:-false}" \
+            -f auto_continue=true \
+            -f chain_depth="$NEXT"
+          echo "::notice::已自動觸發第 ${NEXT} 輪接續，會在本輪結束後開始。"
