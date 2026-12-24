@@ -35,6 +35,7 @@ daily 預設採歷史保護模式：只替換指定交易日／統計日快照�
 """
 
 import json, re, time, os, math, sys, unicodedata
+import gzip
 import hashlib
 import random
 import threading
@@ -2807,6 +2808,114 @@ _MARKET_CLOSE_NAME_CACHE = {}
 _MARKET_CLOSE_DAY_LOCKS = {}
 _MARKET_CLOSE_DAY_LOCKS_GUARD = threading.Lock()
 
+# 過去的官方行情不會再變，存進 CACHE_DIR 跨次沿用。
+# 舊版只放在記憶體，程式結束就消失：只要有一檔停牌股或冷門權證補不齊價格，
+# 每次 repair 都會把整段區間（模擬為 65～142 個交易日）重新下載一次；
+# 型態用的個股月成交資料也是每次全部重抓。
+# 當天與當月的資料還會更新，一律不存。設 OFFICIAL_MARKET_DISK_CACHE=0 可關閉。
+OFFICIAL_MARKET_DISK_CACHE = USE_CACHE and os.getenv(
+    "OFFICIAL_MARKET_DISK_CACHE", "1"
+).strip().lower() not in ("0", "false", "no")
+MARKET_SNAPSHOT_DISK_DIR = os.path.join(CACHE_DIR, "market_close_snapshots")
+# 一天約 0.45 MB。事件價格區間最長約 240 個交易日，留 300 天即可涵蓋。
+MARKET_SNAPSHOT_DISK_MAX_DAYS = 300
+# 正常交易日上市約 1,070 檔、上櫃約 880 檔四碼股票有收盤價；
+# 低於此數代表回應不完整，不存檔，下次照常重新下載。
+MARKET_SNAPSHOT_DISK_MIN_STOCKS = 500
+
+
+def _is_past_taipei_date(date_key):
+    """日期（YYYY/MM/DD）是否早於台北今天；只有過去的官方行情才可存檔沿用。"""
+    today_key = datetime.now(timezone(timedelta(hours=8))).strftime("%Y/%m/%d")
+    return bool(date_key) and date_key < today_key
+
+
+def _write_official_cache_json(path, payload):
+    """先寫暫存檔再換名，避免中斷時留下寫到一半的存檔。"""
+    temp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with gzip.open(temp_path, "wt", encoding="utf-8", compresslevel=6) as handle:
+            json.dump(payload, handle, ensure_ascii=False, separators=(",", ":"))
+        os.replace(temp_path, path)
+        return True
+    except Exception as exc:
+        print(f"  ⚠️ 官方行情存檔失敗，下次會重新下載：{path}｜{type(exc).__name__}: {exc}")
+        return False
+
+
+def _read_official_cache_json(path):
+    if not OFFICIAL_MARKET_DISK_CACHE or FORCE_FULL_CACHE_REFRESH:
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as handle:
+            return json.load(handle)
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        print(f"  ⚠️ 官方行情存檔無法讀取，改為重新下載：{path}｜{type(exc).__name__}: {exc}")
+        return None
+
+
+def _market_snapshot_disk_path(target_key):
+    return os.path.join(MARKET_SNAPSHOT_DISK_DIR, f"{target_key.replace('/', '')}.json.gz")
+
+
+def _load_market_snapshot_from_disk(target_key):
+    """把某一天的存檔放回記憶體快取；沒有可用存檔時回傳 False。"""
+    payload = _read_official_cache_json(_market_snapshot_disk_path(target_key))
+    if payload is None:
+        return False
+    try:
+        if payload["date"] != target_key:
+            return False
+        prices = dict(payload["prices"])
+        seen_codes = set(payload["seen"])
+        money = dict(payload["money"])
+        zero_codes = set(payload["zero"])
+        names = dict(payload["names"])
+    except (KeyError, TypeError, ValueError):
+        return False
+    with _MARKET_CLOSE_PRICE_CACHE_LOCK:
+        _MARKET_CLOSE_PRICE_CACHE[target_key] = prices
+        _MARKET_CLOSE_SEEN_CODE_CACHE[target_key] = seen_codes
+        _MARKET_CLOSE_MONEY_CACHE[target_key] = money
+        _MARKET_CLOSE_ZERO_TRADE_CACHE[target_key] = zero_codes
+        _MARKET_CLOSE_NAME_CACHE[target_key] = names
+    count_event("全市場行情沿用存檔交易日")
+    return True
+
+
+def _save_market_snapshot_to_disk(target_key, stock_counts, names):
+    """兩市場都成功、筆數正常且日期已過才存檔。"""
+    if (
+        not OFFICIAL_MARKET_DISK_CACHE
+        or not _is_past_taipei_date(target_key)
+        or not names
+        or len(stock_counts) < 2
+        or min(stock_counts.values()) < MARKET_SNAPSHOT_DISK_MIN_STOCKS
+    ):
+        return
+    with _MARKET_CLOSE_PRICE_CACHE_LOCK:
+        payload = {
+            "date": target_key,
+            "prices": _MARKET_CLOSE_PRICE_CACHE[target_key],
+            "seen": sorted(_MARKET_CLOSE_SEEN_CODE_CACHE[target_key]),
+            "money": _MARKET_CLOSE_MONEY_CACHE[target_key],
+            "zero": sorted(_MARKET_CLOSE_ZERO_TRADE_CACHE[target_key]),
+            "names": names,
+        }
+    if not _write_official_cache_json(_market_snapshot_disk_path(target_key), payload):
+        return
+    stored = sorted(
+        name for name in os.listdir(MARKET_SNAPSHOT_DISK_DIR) if name.endswith(".json.gz")
+    )
+    for name in stored[:-MARKET_SNAPSHOT_DISK_MAX_DAYS]:
+        try:
+            os.remove(os.path.join(MARKET_SNAPSHOT_DISK_DIR, name))
+        except OSError:
+            pass  # 其他執行緒可能已經刪掉同一份舊檔。
+
 # 價格序列日期索引：以 dict 物件身分為主鍵，同一序列只排序一次。
 _SORTED_PRICE_DATES_CACHE_LOCK = threading.Lock()
 _SORTED_PRICE_DATES_CACHE = {}
@@ -3403,6 +3512,13 @@ def _fetch_market_close_snapshot_for_date(target_date):
                     set(_MARKET_CLOSE_SEEN_CODE_CACHE.get(target_key, set())),
                 )
 
+        if _load_market_snapshot_from_disk(target_key):
+            with _MARKET_CLOSE_PRICE_CACHE_LOCK:
+                return (
+                    dict(_MARKET_CLOSE_PRICE_CACHE[target_key]),
+                    set(_MARKET_CLOSE_SEEN_CODE_CACHE[target_key]),
+                )
+
         endpoints = [
             (
                 "TWSE",
@@ -3514,6 +3630,7 @@ def _fetch_market_close_snapshot_for_date(target_date):
         all_zero_codes = set()
         all_other_codes = set()
         market_results = []
+        stock_counts = {}
         successful_markets = 0
 
         with ThreadPoolExecutor(max_workers=2) as executor:
@@ -3533,6 +3650,7 @@ def _fetch_market_close_snapshot_for_date(target_date):
                     )
                     if seen_codes:
                         successful_markets += 1
+                    stock_counts[market_name] = sum(len(code) == 4 for code in market_prices)
                 except Exception as exc:
                     market_results.append(f"{market_name}:失敗")
                     print(
@@ -3551,6 +3669,8 @@ def _fetch_market_close_snapshot_for_date(target_date):
         if all_names:
             with _MARKET_CLOSE_PRICE_CACHE_LOCK:
                 _MARKET_CLOSE_NAME_CACHE[target_key] = dict(all_names)
+        if successful_markets == len(endpoints):
+            _save_market_snapshot_to_disk(target_key, stock_counts, all_names)
 
         print(
             f"  ✅ 單日全市場收盤價批次：{target_key}｜"
@@ -3838,10 +3958,16 @@ def fetch_price_plan_batch_first(
         if trade_day.strftime("%Y/%m/%d") in wanted_by_day
     ]
     day_workers = min(PRICE_MARKET_SNAPSHOT_DAY_WORKERS, max(len(day_keys), 1))
+    stored_days = sum(
+        _market_close_snapshot_fully_cached(key)
+        or (OFFICIAL_MARKET_DISK_CACHE and os.path.exists(_market_snapshot_disk_path(key)))
+        for key in day_keys
+    )
 
     print(
         f"  {label}全市場批次價：{len(day_keys):,} 個交易日｜"
-        f"最多 {len(day_keys) * 2:,} 個市場請求｜"
+        f"沿用已下載 {stored_days:,} 天｜"
+        f"最多 {(len(day_keys) - stored_days) * 2:,} 個市場請求｜"
         f"同時處理 {day_workers} 個交易日"
     )
 
@@ -18588,6 +18714,43 @@ def _pattern_parse_roc_date(value):
     return normalize_date_str(text_value)
 
 
+def _pattern_official_month_disk_path(stock_code, month_key):
+    return os.path.join(CACHE_DIR, "pattern_official_month", f"{stock_code}_{month_key}.json.gz")
+
+
+def _load_pattern_official_month_from_disk(stock_code, month_key):
+    payload = _read_official_cache_json(_pattern_official_month_disk_path(stock_code, month_key))
+    try:
+        if payload["stock"] != stock_code or payload["month"] != month_key:
+            return []
+        return [
+            {"date": date_key, "Trading_Volume": float(volume), "Trading_money": float(money)}
+            for date_key, volume, money in payload["rows"]
+        ]
+    except (KeyError, TypeError, ValueError):
+        return []
+
+
+def _save_pattern_official_month_to_disk(stock_code, month_key, rows):
+    """只存已結束的月份；查無資料可能是連線失敗，不存，下次照常重新查詢。"""
+    month_prefix = f"{month_key[:4]}/{month_key[4:]}/"
+    if (
+        not OFFICIAL_MARKET_DISK_CACHE
+        or not rows
+        or not _is_past_taipei_date(f"{month_prefix}31")
+        or not all(row["date"].startswith(month_prefix) for row in rows)
+    ):
+        return
+    _write_official_cache_json(
+        _pattern_official_month_disk_path(stock_code, month_key),
+        {
+            "stock": stock_code,
+            "month": month_key,
+            "rows": [[row["date"], row["Trading_Volume"], row["Trading_money"]] for row in rows],
+        },
+    )
+
+
 def _pattern_official_month_dataframe(stock_code, month_dt):
     """交易所月資料只用來補 MoneyDJ 沒有的精確成交金額；不改寫 MoneyDJ OHLC。"""
     month_key = month_dt.strftime("%Y%m")
@@ -18597,9 +18760,10 @@ def _pattern_official_month_dataframe(stock_code, month_dt):
         if cached is not None:
             return cached.copy()
 
-    rows = []
+    rows = _load_pattern_official_month_from_disk(stock_code, month_key)
+    loaded_from_disk = bool(rows)
     session = get_thread_session()
-    endpoints = [
+    endpoints = [] if loaded_from_disk else [
         (
             "TWSE",
             "https://www.twse.com.tw/exchangeReport/STOCK_DAY",
@@ -18660,6 +18824,8 @@ def _pattern_official_month_dataframe(stock_code, month_dt):
                 break
         except Exception:
             continue
+    if not loaded_from_disk:
+        _save_pattern_official_month_to_disk(stock_code, month_key, rows)
 
     result = pd.DataFrame(rows)
     if result.empty:
