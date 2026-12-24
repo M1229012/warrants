@@ -33,10 +33,12 @@ import os
 import math
 import re
 import json
+import time
 import argparse
 from pathlib import Path
 from collections import defaultdict, Counter
 from datetime import datetime, date, timedelta
+from functools import lru_cache
 
 import requests
 import pandas as pd
@@ -440,6 +442,57 @@ def strip_gsheet_text_prefix(v):
     return s[1:] if s.startswith("'") else s
 
 
+GSHEET_READ_RETRY_WAIT_SECONDS = (5, 15, 30, 60)
+
+
+class GSheetReadFailed(SystemExit):
+    """
+    Google Sheet 讀取失敗，停止整支程式，不產圖也不發送 Discord。
+
+    繼承 SystemExit 是刻意的：各讀表函式都有 except Exception，
+    一般例外會被略過，變成發出缺資料的圖片。
+    """
+
+
+def _is_retryable_gsheet_error(exc: Exception) -> bool:
+    """限流、伺服器暫時錯誤與連線中斷才重試；權限或設定錯誤重試也沒有用。"""
+    if isinstance(exc, (
+        requests.exceptions.ConnectionError,
+        requests.exceptions.Timeout,
+        requests.exceptions.ChunkedEncodingError,
+    )):
+        return True
+    if type(exc).__name__ == "TransportError":  # google-auth 換取憑證時斷線
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    return status in (408, 429, 500, 502, 503, 504)
+
+
+def _fetch_worksheet_values(sheet_name: str) -> list[list[str]]:
+    max_attempts = len(GSHEET_READ_RETRY_WAIT_SECONDS) + 1
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return get_gsheet().worksheet(sheet_name).get_all_values()
+        except Exception as exc:
+            # 工作表不存在不是讀取失敗；舊版試算表可能沒有某些表，沿用呼叫端原本的處理。
+            if type(exc).__name__ == "WorksheetNotFound":
+                raise
+
+            detail = f"{sheet_name}｜{type(exc).__name__}: {exc}"
+            if attempt >= max_attempts or not _is_retryable_gsheet_error(exc):
+                raise GSheetReadFailed(
+                    f"❌ Google Sheet 讀取失敗，停止產圖，不發送 Discord：{detail}"
+                ) from exc
+
+            wait_seconds = GSHEET_READ_RETRY_WAIT_SECONDS[attempt - 1]
+            print(
+                f"  ⚠️ Google Sheet 讀取失敗，{wait_seconds} 秒後重試"
+                f"（{attempt}/{max_attempts - 1}）：{detail}"
+            )
+            time.sleep(wait_seconds)
+
+
 def worksheet_values(sheet_name: str) -> list[list[str]]:
     if sheet_name in _WORKSHEET_VALUES_CACHE:
         return [
@@ -447,9 +500,7 @@ def worksheet_values(sheet_name: str) -> list[list[str]]:
             for row in _WORKSHEET_VALUES_CACHE[sheet_name]
         ]
 
-    sh = get_gsheet()
-    ws = sh.worksheet(sheet_name)
-    values = ws.get_all_values()
+    values = _fetch_worksheet_values(sheet_name)
 
     _WORKSHEET_VALUES_CACHE[sheet_name] = [
         list(row)
@@ -467,19 +518,11 @@ def worksheet_values(sheet_name: str) -> list[list[str]]:
     ]
 
 
-def read_gsheet_table(
-    sheet_name: str,
-    needed_cols: list[str] | None = None,
-    filter_tracked_brokers: bool = True,
-) -> pd.DataFrame:
-    """
-    讀取一般工作表：
-    - 第 1 列是表頭
-    - 後面是資料
-    - 自動補齊欄位數
-    - 只保留 needed_cols 交集
-    - 預設只保留 TRACKED_BROKERS；若要讀全分點資料，可傳 filter_tracked_brokers=False
-    """
+_SHEET_FRAME_CACHE: dict[str, pd.DataFrame] = {}
+
+
+def _build_sheet_frame(sheet_name: str) -> pd.DataFrame:
+    """把整張工作表整理成 DataFrame；同一張表會被多個功能讀取，只整理一次。"""
     values = worksheet_values(sheet_name)
     if not values:
         return pd.DataFrame()
@@ -498,7 +541,25 @@ def read_gsheet_table(
             row = row[:n_cols]
         rows.append([strip_gsheet_text_prefix(x) for x in row])
 
-    df = pd.DataFrame(rows, columns=headers).fillna("")
+    return pd.DataFrame(rows, columns=headers).fillna("")
+
+
+def read_gsheet_table(
+    sheet_name: str,
+    needed_cols: list[str] | None = None,
+    filter_tracked_brokers: bool = True,
+) -> pd.DataFrame:
+    """
+    讀取一般工作表：
+    - 第 1 列是表頭
+    - 後面是資料
+    - 自動補齊欄位數
+    - 只保留 needed_cols 交集
+    - 預設只保留 TRACKED_BROKERS；若要讀全分點資料，可傳 filter_tracked_brokers=False
+    """
+    if sheet_name not in _SHEET_FRAME_CACHE:
+        _SHEET_FRAME_CACHE[sheet_name] = _build_sheet_frame(sheet_name)
+    df = _SHEET_FRAME_CACHE[sheet_name].copy()
 
     if needed_cols is not None:
         keep_cols = [c for c in needed_cols if c in df.columns]
@@ -583,7 +644,12 @@ def parse_date_value(v) -> date | None:
     if v is None:
         return None
 
-    s = strip_gsheet_text_prefix(v)
+    return _parse_date_text(strip_gsheet_text_prefix(v))
+
+
+@lru_cache(maxsize=None)
+def _parse_date_text(s: str) -> date | None:
+    """同一個日期字串會在各工作表重複上千次，解析一次後直接沿用。"""
     if not s or s == "-":
         return None
 
@@ -1961,9 +2027,9 @@ def resolve_target_identity(
         underlying = parsed_target_code
 
     if underlying and not looks_like_warrant_code(underlying):
-        mapped_name = get_stock_name_map().get(underlying, "")
-        if not underlying_name and mapped_name:
-            underlying_name = mapped_name
+        # 已有名稱就不查對照表，避免為此多讀五張事件工作表。
+        if not underlying_name:
+            underlying_name = get_stock_name_map().get(underlying, "")
 
     if underlying_name and (not underlying or looks_like_warrant_code(underlying)):
         mapped_code = get_stock_code_by_name(underlying_name)
@@ -2999,6 +3065,17 @@ def append_daily_sell_rows_from_gsheet(sells: list[dict], target: date):
             "賣出成本", "對應買進成本", "買進成本", "已實現成本", "FIFO成本",
         ]), 0)
 
+        # 新版主程式有寫「成本狀態」卻沒有報酬率，代表它已判定這筆算不出來
+        # （例如「同日標的淨額」是多檔權證買賣相抵後的淨額）。
+        # 這時不可再用事件的混合均價補算，否則會印出錯誤報酬率；直接顯示「-」。
+        return_unavailable = (
+            IS_NEW_GSHEET_DATA
+            and daily_return_pct is None
+            and bool(strip_gsheet_text_prefix(r.get("成本狀態", "")))
+        )
+        if return_unavailable:
+            daily_buy_amount = 0.0
+
         if lookup_info:
             if is_unclassified_event(event):
                 event = lookup_info.get("event", event)
@@ -3010,7 +3087,7 @@ def append_daily_sell_rows_from_gsheet(sells: list[dict], target: date):
                 warrant_name = lookup_info.get("warrant_name", warrant_name)
 
             return_pct = daily_return_pct
-            if return_pct is None:
+            if return_pct is None and not return_unavailable:
                 return_pct = normalize_return_pct(lookup_info.get("return_pct"))
             buy_amount = daily_buy_amount
 
@@ -3022,7 +3099,9 @@ def append_daily_sell_rows_from_gsheet(sells: list[dict], target: date):
             buy_avg = safe_float(lookup_info.get("buy_avg"), 0)
             sell_avg = safe_float(r.get("賣出均價"), 0)
 
-            if buy_avg > 0 and sell_qty > 0 and safe_float(buy_amount, 0) <= 0:
+            if return_unavailable:
+                pass
+            elif buy_avg > 0 and sell_qty > 0 and safe_float(buy_amount, 0) <= 0:
                 buy_amount = buy_avg * sell_qty * NTD_PER_WARRANT_POINT
                 if return_pct is None and sell_avg > 0:
                     return_pct = ((sell_avg - buy_avg) / buy_avg) * 100.0
@@ -3841,6 +3920,7 @@ def draw_report_image(
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
+    @lru_cache(maxsize=None)
     def measure_text_width(s, size=14, fp=None):
         ghost = ax.text(0, 0, str(s), fontsize=size, fontproperties=fp or FONT, alpha=0)
         bb = ghost.get_window_extent(renderer=renderer)
@@ -4324,6 +4404,7 @@ def draw_consensus_buy_image(
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
+    @lru_cache(maxsize=None)
     def measure_text_width(s, size=14, fp=None):
         ghost = ax.text(0, 0, str(s), fontsize=size, fontproperties=fp or FONT, alpha=0)
         bb = ghost.get_window_extent(renderer=renderer)
@@ -4726,6 +4807,7 @@ def draw_all_broker_win_rate_stats_image(target: date, output_path: Path):
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
+    @lru_cache(maxsize=None)
     def measure_text_width(s, size=11.5, fp=None):
         ghost = ax.text(0, 0, str(s), fontsize=size, fontproperties=fp or FONT, alpha=0)
         bb = ghost.get_window_extent(renderer=renderer)
@@ -5750,6 +5832,7 @@ def draw_weekly_warrant_consensus_image(target: date, output_path: Path, window_
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
+    @lru_cache(maxsize=None)
     def measure_text_width(s, size=13.0, fp=None):
         ghost = ax.text(0, 0, str(s), fontsize=size, fontproperties=fp or FONT, alpha=0)
         bb = ghost.get_window_extent(renderer=renderer)
@@ -6489,6 +6572,7 @@ def draw_broker_10d_detail_image(target: date, broker: str, output_path: Path):
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
 
+    @lru_cache(maxsize=None)
     def measure_text_width(s, size=13.0, fp=None):
         ghost = ax.text(0, 0, str(s), fontsize=size, fontproperties=fp or FONT, alpha=0)
         bb = ghost.get_window_extent(renderer=renderer)
