@@ -81,40 +81,74 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 每次執行都是全新的機器，字型不會留著。存進快取後，平常直接還原，
+      # 不必每次從 Ubuntu 軟體庫下載；要重新抓字型時把 key 的 v1 改成 v2。
+      - name: Restore font cache
+        uses: actions/cache@v4
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: "1"
+        with:
+          path: .cache/noto-cjk
+          key: noto-sans-cjk-${{ runner.os }}-v1
+
       - name: Install system fonts
         shell: bash
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
 
-          FONT_FILE="/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"
+          FONT_DIR="/usr/share/fonts/opentype/noto"
+          CACHE_DIR=".cache/noto-cjk"
+          REGULAR="NotoSansCJK-Regular.ttc"
+          BOLD="NotoSansCJK-Bold.ttc"
+          MAX_ATTEMPTS=4
+
+          has_fonts() {
+            test -s "$1/${REGULAR}" && test -s "$1/${BOLD}"
+          }
 
           # 這個函式放在 if 條件裡呼叫時 set -e 不會生效，
           # 所以每一步都要自己 return，最後用字型檔是否存在當作成功與否。
+          # 平常整段只要 10～30 秒，所以卡住時早點放棄重試；
+          # 先下載再安裝，逾時只會中斷下載，不會中斷安裝到一半的套件。
           install_fonts() {
-            sudo timeout 300s apt-get update -qq || return 1
-            sudo timeout 600s apt-get install -y --no-install-recommends \
+            sudo timeout 60s apt-get update -qq || return 1
+            sudo timeout 120s apt-get install -y --no-install-recommends --download-only \
               -o Acquire::Retries=3 fonts-noto-cjk || return 1
-            fc-cache -f || return 1
-            test -f "${FONT_FILE}"
+            sudo apt-get install -y --no-install-recommends fonts-noto-cjk || return 1
+            has_fonts "${FONT_DIR}"
           }
 
-          if [ -f "${FONT_FILE}" ]; then
+          if has_fonts "${FONT_DIR}"; then
             echo "✅ Noto Sans CJK 已存在，略過安裝"
+          elif has_fonts "${CACHE_DIR}"; then
+            sudo mkdir -p "${FONT_DIR}"
+            sudo cp "${CACHE_DIR}/${REGULAR}" "${CACHE_DIR}/${BOLD}" "${FONT_DIR}/"
+            echo "✅ 已從快取還原 Noto Sans CJK，不需下載"
           else
             echo "開始安裝 Noto Sans CJK 字型"
 
-            if ! install_fonts; then
-              echo "⚠️ 第一次安裝字型失敗或逾時，等待 10 秒後重試"
-              sleep 10
-              if ! install_fonts; then
+            for ((attempt = 1; attempt <= MAX_ATTEMPTS; attempt++)); do
+              if install_fonts; then
+                break
+              fi
+              if ((attempt == MAX_ATTEMPTS)); then
                 echo "❌ Noto Sans CJK 字型安裝失敗，停止執行以免產出亂碼圖片"
                 exit 1
               fi
-            fi
+              echo "⚠️ 第 ${attempt} 次安裝字型失敗或逾時，等待 10 秒後重試"
+              sleep 10
+            done
 
-            echo "✅ Noto Sans CJK 字型安裝完成：${FONT_FILE}"
+            echo "✅ Noto Sans CJK 字型安裝完成"
           fi
+
+          if ! has_fonts "${CACHE_DIR}"; then
+            mkdir -p "${CACHE_DIR}"
+            cp "${FONT_DIR}/${REGULAR}" "${FONT_DIR}/${BOLD}" "${CACHE_DIR}/"
+          fi
+
+          fc-cache -f
 
       - name: Set up Python
         uses: actions/setup-python@v5
