@@ -6,9 +6,9 @@ on:
   workflow_dispatch:
     inputs:
       max_branches:
-        description: "完整統計幾家分點（依抽查的大額買進次數，由多到少）"
+        description: "最多統計幾家分點；0＝不限，抽查後有常常大額買進的全部統計"
         required: false
-        default: "200"
+        default: "0"
         type: string
       force_redownload_dates:
         description: "強制重抓日期，逗號分隔，例如 2023-06-21,2023-06-26"

@@ -3,8 +3,12 @@
 全分點權證勝率統計（所有分點同一套規則）
 
 資料：FinMind 權證分點（2023-06-21 起），用一般 Sponsor 就能查的「一個分點、一天」，分批存檔、可續跑。
-　　　全部分點 × 每一天要查 70 多萬次，所以分兩步，選分點時只看買多買少，不看賺賠：
-　　　(1) 每 14 個交易日抽一天，全部分點都查；(2) 抽查中最常大額買進的分點，再把每一天都查完整。
+　　　全部分點 × 每一天要查太多次，所以分段查，能提早確定不合格的就不再往下查：
+　　　(1) 全部分點抽查最近一年，剔除造市、隔日沖、很少大額買進的（只看買賣行為，不看賺賠）。
+　　　(2) 剩下的「全部」查最近一年每一天，用同一套規則統計。
+　　　(3) 最近一年表現通過的才一路往前查到 2023-06 驗證；另外隨機抽一組合格分點一起查，當前段期間的比較基準。
+　　　　  沒通過 (2) 的在排除運氣時一律當成「看不出實力」，所以分段查只會更嚴，不會讓靠運氣的混進來。
+　　　權證市價用整日股價表的成交金額 ÷ 成交量。
 輸出：一份 Excel。不寫 Google Sheet，也不發送 Discord；紀錄檔只印筆數，不印分點成績。
 
 統一規則（沒有任何分點例外）
@@ -16,11 +20,12 @@
 5. 成本：所有分點都扣相同的手續費與證交稅。
 6. 只算資料起始日之後上市的權證，因為更早上市的看不到完整買賣。
 7. 過濾：發行商造市部位、隔日沖分點、次數不足的分點；次數少但單筆很大的另外列。
-8. 比較基準：同一個月份、這次有完整統計的全體分點的勝率，只在大多頭進場的分點不會因此佔便宜。
-9. 入榜：前段期間與最近一年都要贏過同期全體、都賺錢，而且排除運氣的可能。
+8. 比較基準：同一個月份其他合格分點的勝率，只在大多頭進場的分點不會因此佔便宜。
+9. 入榜：最近一年和更早的前段期間都要贏過同期其他分點、都賺錢，而且排除運氣的可能。
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -48,7 +53,7 @@ os.environ.setdefault("MOPS_IDENTITY_SEED_PATH", str(SCRIPT_DIR / "mops_warrant_
 os.environ.setdefault("IDENTITY_INDEX_CACHE_HOURS", "12")
 import warrant_broker_ma_history as base  # noqa: E402
 
-PROGRAM_VERSION = "1.1.0"
+PROGRAM_VERSION = "2.0.0"
 START_DAY = base.FINMIND_DOCUMENTED_START
 
 EVENT_MIN_AMOUNT = 1_000_000      # 單日淨買 ≥ 100 萬才算事件
@@ -58,25 +63,33 @@ FEE_RATE = 0.001425               # 手續費，買賣各一次，不打折
 TAX_RATE = 0.001                  # 權證賣出證交稅
 PRICE_WINDOW_DAYS = 10            # 估價可往前找幾個交易日內的成交價
 
-MIN_TRADES = 30                   # 進正式統計至少幾次交易
-MIN_TRADES_EACH_PERIOD = 10       # 前段、近一年各至少幾次
+MIN_TRADES = 20                   # 進正式統計：最近一年至少幾次交易
+MIN_TRADES_EARLY = 10             # 入榜：前段期間至少幾次
 BIG_EVENT_AMOUNT = 5_000_000      # 次數不足但單筆中位數 ≥ 500 萬，另列「大額少量」
 OVERNIGHT_SOLD_SHARE = 0.5        # 隔一個交易日就賣掉一半以上＝隔日沖交易
 OVERNIGHT_BRANCH_RATE = 0.5       # 隔日沖交易占一半以上＝隔日沖分點
 HQ_OWN_SHARE = 0.10               # 發行商總公司：自家權證占成交一成以上＝造市
 MM_TOP_ISSUER_SHARE = 0.5         # 任何分點：單一發行商占一半以上，且
 MM_WARRANTS_PER_DAY = 100         # 平均每天交易超過 100 檔權證＝造市
-RECENT_MONTHS = 12
+RECENT_MONTHS = 12                # 最近一年（實際多查兩個月，因為最後兩個月買的還不能算輸贏）
+SCREEN_LUCK = 0.10                # 最近一年靠運氣的機率在一成以下，才值得往前驗證
+CONTROL_BRANCHES = 25             # 隨機抽幾家合格分點，當前段期間的比較基準
+HALFWAY_TRADES = 6                # 查完最近半年還不到 6 次的，整年很難滿 20 次，不再往下查
 MAX_LUCK_RATE = 0.05              # 多重比較後，入榜名單中預期靠運氣的比例上限
 MAX_MISSING_DAY_PCT = 1.0
 MAX_UNMATCHED_AMOUNT_PCT = float(os.getenv("MAX_IDENTITY_UNMATCHED_PCT", "5"))
 
-SURVEY_EVERY = 14                 # 每隔幾個交易日抽查一天
-MAX_BRANCHES = max(int(os.getenv("MAX_BRANCHES", "").strip() or "200"), 1)   # 完整統計幾家（依抽查的大額買進次數）
-MAX_LARGE_BRANCHES = 40           # 名次在後、但曾單日買 500 萬以上的，最多再補幾家
+SURVEY_EVERY = 8                  # 抽查：最近一年每隔幾個交易日抽一天
+SURVEY_SMALL_AMOUNT = 100_000     # 前 12 個抽查日，單日買同一檔股票從沒到 10 萬的就不再查
+SURVEY_MIN_EVENTS = 2             # 抽查至少抽到幾次大額買進，才值得查完整
+MAX_BRANCHES = max(int(os.getenv("MAX_BRANCHES", "").strip() or "0"), 0)     # 0＝不限家數
+MAX_LARGE_BRANCHES = 30           # 次數少、但曾單日買 500 萬以上的，最多再補幾家
+CONTINUED = os.getenv("CONTINUATION_DEPTH", "0").strip() not in ("", "0")    # 自動接續的那幾輪
+MARKET, SINGLE = "*", "$"         # 存檔時代替分點代號：整日市價、單一權證市價
+WARRANT_CODE = re.compile(r"(0[3-9]|7[0-9])[0-9A-Z]{4}$")
 
 SPONSOR_HOURLY_LIMIT = 6000       # FinMind Sponsor 每小時次數
-RESERVE_NORMAL = 1500             # 留給其他流程的次數
+RESERVE_NORMAL = 1000             # 留給其他流程的次數
 RESERVE_BUSY = 3500               # 平日傍晚每天發圖的時段多留一些
 BUSY_HOURS = (18, 22)
 USAGE_CHECK_SECONDS = 60
@@ -85,6 +98,7 @@ QUOTA_PATIENCE_SECONDS = 90 * 60  # 暫停後一直沒恢復，多久就放棄
 RETRY_SECONDS = 2
 FLUSH_EVERY = 400                 # 每查幾次存檔一次
 TAIPEI = timezone(timedelta(hours=8))
+FLUSH_ROWS = 400_000
 BRANCH_URL = f"{base.FINMIND_API_BASE}/taiwan_stock_warrant_trading_daily_report"
 USAGE_URL = "https://api.web.finmindtrade.com/v2/user_info"
 
@@ -96,6 +110,7 @@ REQUIRE_EXCEL_PASSWORD = os.getenv("REQUIRE_EXCEL_PASSWORD", "0").strip() in ("1
 EXIT_CONTINUE = 75                # 還沒下載完，請用同一份快取再跑一次
 
 PART_DIR = base.CACHE_ROOT / "branch_parts"
+LAST_DAY_PATH = base.CACHE_ROOT / "last_day.txt"
 DAILY_DIR = base.CACHE_ROOT.parent / "all_broker_daily_build"      # 每次重新整理，不需要保存
 UNDERLYING_DIR = base.CACHE_ROOT / "underlying_close"
 DAILY_COLUMNS = ["broker", "code", "buy_qty", "sell_qty", "buy_amt", "sell_amt"]
@@ -180,7 +195,13 @@ class QuotaGate:
 
 
 def ask_branch(gate: QuotaGate, day: str, broker: str) -> list[dict[str, Any]]:
-    """查一個分點一天的權證買賣。"""
+    """查一個分點一天的權證買賣；代號是 * 時查整日市價，$ 開頭時查單一權證到那天為止的市價。"""
+    url, params = BRANCH_URL, {"securities_trader_id": broker, "date": day}
+    if broker == MARKET:
+        url, params = base.FINMIND_DATA_URL, {"dataset": "TaiwanStockPrice", "start_date": day}
+    elif broker.startswith(SINGLE):
+        url, params = base.FINMIND_DATA_URL, {"dataset": "TaiwanStockPrice", "data_id": broker[1:],
+                                              "start_date": START_DAY, "end_date": day}
     reason = ""
     for attempt in range(3):
         if attempt:
@@ -188,8 +209,7 @@ def ask_branch(gate: QuotaGate, day: str, broker: str) -> list[dict[str, Any]]:
         gate.wait()
         try:
             response = base.get_session().get(
-                BRANCH_URL, params={"securities_trader_id": broker, "date": day},
-                headers=base.finmind_headers(), timeout=(10, 90))
+                url, params=params, headers=base.finmind_headers(), timeout=(10, 120))
             status = response.status_code
             if status == 402:
                 gate.back_off()
@@ -245,6 +265,25 @@ def compact_rows(rows: Iterable[dict[str, Any]], day: str, broker: str) -> tuple
     return [(day, broker, code, *(int(round(v)) for v in value)) for code, value in totals.items()], name, invalid
 
 
+def compact_prices(rows: Iterable[dict[str, Any]], day: str, broker: str) -> tuple[list[tuple], str, int]:
+    """股價表 → 每檔權證每天的成交量與成交金額，放在買進欄位；沒有成交的不存。"""
+    found, invalid = [], 0
+    for row in rows:
+        code, when = base.normalize_code(row.get("stock_id")), str(row.get("date", ""))[:10]
+        if broker == MARKET and when != day:
+            raise RuntimeError(f"要查 {day} 的市價，卻收到 {when} 的資料")
+        if not WARRANT_CODE.match(code):
+            continue
+        try:
+            volume, money = int(row["Trading_Volume"]), int(row["Trading_money"])
+        except (KeyError, TypeError, ValueError):
+            invalid += 1
+            continue
+        if volume > 0 and money > 0:
+            found.append((when, broker, code, volume, 0, money, 0))
+    return found, "", invalid
+
+
 class BranchStore:
     """查過的「日期＋分點」與買賣資料。分批存檔，中斷後可接續；同一組重查時以最新一批為準。"""
 
@@ -280,7 +319,7 @@ class BranchStore:
         self.invalid += invalid
         self.remember(broker, name, day)
         self.added += 1
-        if len(self.pairs) >= FLUSH_EVERY:
+        if len(self.pairs) >= FLUSH_EVERY or len(self.rows) >= FLUSH_ROWS:
             self.flush()
 
     def flush(self) -> None:
@@ -311,7 +350,7 @@ class BranchStore:
             number = int(path.name.split(".")[0])
             part = pd.read_parquet(path.with_name(path.name.replace(".asked.", ".rows.")))
             stale = {(d, b) for d, b in pd.read_parquet(path, columns=["day", "broker"]).itertuples(index=False, name=None)
-                     if latest[(d, b)] != number}
+                     if latest[(d, b)] != number and not b.startswith(SINGLE)}
             if stale:
                 part = part[np.array([pair not in stale for pair in zip(part["day"], part["broker"])], dtype=bool)]
             part["day"], part["broker"] = part["day"].astype(day_type), part["broker"].astype(broker_type)
@@ -343,7 +382,8 @@ def fetch_pairs(store: BranchStore, gate: QuotaGate, pairs: Iterable[tuple[str, 
                     break
                 pair, future = running.popleft()
                 try:
-                    rows, name, invalid = compact_rows(future.result(), *pair)
+                    reader = compact_prices if pair[1][0] in (MARKET, SINGLE) else compact_rows
+                    rows, name, invalid = reader(future.result(), *pair)
                 except TimeUp:
                     queue.append(pair)
                     continue
@@ -377,82 +417,192 @@ def fetch_pairs(store: BranchStore, gate: QuotaGate, pairs: Iterable[tuple[str, 
     return not queue
 
 
-def survey_activity(store: BranchStore, brokers: list[str], days: list[str], contracts: pd.DataFrame) -> pd.DataFrame:
-    """抽查日裡，每個分點有幾次大額買進、最大一次多少。只看買多買少，不看賺賠。"""
-    frame = store.load(brokers, days)
-    is_call = contracts["is_call"].to_numpy(dtype=bool)
-    targets = contracts["target"].to_numpy(dtype=object)
+def prepare_rows(frame: pd.DataFrame, contracts: pd.DataFrame, days: list[str]) -> pd.DataFrame:
+    """替每一列補上「當時是哪一檔權證」與第幾個交易日；對不到的列去掉。"""
+    order = {day: i for i, day in enumerate(days)}
     resolver = ContractResolver(contracts)
-    found = []
+    parts = []
     for day, part in frame.groupby("day", observed=True):
+        codes, values = pd.factorize(part["code"])
         lookup = resolver.lookup(str(day))
-        contract = part["code"].map(lookup).fillna(-1).to_numpy(dtype=np.int64)
-        part = part[(contract >= 0) & is_call[np.maximum(contract, 0)]]
-        contract = part["code"].map(lookup).to_numpy(dtype=np.int64)
-        net = pd.DataFrame({"broker": part["broker"].astype(str), "target": targets[contract],
-                            "net": part["buy_amt"] - part["sell_amt"]}).groupby(["broker", "target"])["net"].sum()
-        found.append(net[net >= EVENT_MIN_AMOUNT].reset_index())
-    events = pd.concat(found, ignore_index=True) if found else pd.DataFrame(columns=["broker", "target", "net"])
-    table = events.groupby("broker")["net"].agg(["size", "max", "sum"]).reset_index()
-    return table.sort_values(["size", "sum", "broker"], ascending=[False, False, True], ignore_index=True)
+        contract = np.array([lookup.get(c, -1) for c in values], dtype=np.int64)[codes]
+        parts.append(part.assign(contract=contract, day_no=order[str(day)])[contract >= 0])
+    if not parts:
+        return pd.DataFrame(columns=[*ROW_COLUMNS, "contract", "day_no"])
+    return pd.concat(parts, ignore_index=True)
 
 
-def pick_branches(activity: pd.DataFrame) -> list[str]:
+def buying_events(rows: pd.DataFrame, contracts: pd.DataFrame, names: dict[str, str], minimum: float) -> pd.DataFrame:
+    """同分點、同股票、同一天的認購淨買，以及隔一個交易日賣掉的比例。這裡完全不看賺賠。"""
+    columns = ["broker", "target", "day_no", "amount", "sold_next"]
+    if rows.empty:
+        return pd.DataFrame(columns=columns)
+    contract = rows["contract"].to_numpy(dtype=np.int64)
+    own = rows["broker"].astype(str).map({b: head_office_issuer(names.get(b, "")) for b in rows["broker"].unique()})
+    usable = contracts["is_call"].to_numpy(dtype=bool)[contract] & ~(
+        own.ne("").to_numpy() & (own.to_numpy() == contracts["issuer"].to_numpy(dtype=object)[contract]))
+    net = pd.DataFrame({"broker": rows["broker"].astype(str), "contract": contract, "day_no": rows["day_no"],
+                        "target": contracts["target"].to_numpy(dtype=object)[contract],
+                        "qty": rows["buy_qty"] - rows["sell_qty"], "amt": rows["buy_amt"] - rows["sell_amt"],
+                        "price": rows["buy_amt"] / rows["buy_qty"].where(rows["buy_qty"] > 0)})
+    buys = net[usable]
+    buys = buys.assign(amount=buys.groupby(["broker", "target", "day_no"])["amt"].transform("sum"))
+    buys = buys[(buys["amount"] >= minimum) & (buys["qty"] > 0)]
+    sells = net.loc[net["qty"] < 0, ["broker", "contract", "day_no", "qty"]].rename(columns={"qty": "next"})
+    buys = buys.merge(sells.assign(day_no=sells["day_no"] - 1), on=["broker", "contract", "day_no"], how="left")
+    buys["cost"] = buys["price"] * buys["qty"]
+    buys["next"] = np.minimum(-buys["next"].fillna(0), buys["qty"]) / buys["qty"] * buys["cost"]
+    events = buys.groupby(["broker", "target", "day_no"], as_index=False).agg(
+        amount=("amount", "first"), cost=("cost", "sum"), sold=("next", "sum"))
+    events["sold_next"] = events["sold"] / events["cost"]
+    return events[columns]
+
+
+def count_trades(events: pd.DataFrame) -> pd.Series:
+    """相隔 5 個交易日內合併後，每個分點有幾次交易。"""
+    work = events.sort_values(["broker", "target", "day_no"])
+    same = (work["broker"].eq(work["broker"].shift()) & work["target"].eq(work["target"].shift())
+            & (work["day_no"] - work["day_no"].shift() <= MERGE_GAP_DAYS))
+    return work[~same].groupby("broker").size()
+
+
+def screen_branches(rows: pd.DataFrame, events: pd.DataFrame, has_next: Callable[[str, int], bool],
+                    contracts: pd.DataFrame, names: dict[str, str], note: str) -> dict[str, tuple[str, str]]:
+    """只剔除「已經可以確定」的造市與隔日沖；門檻比正式規則嚴，不確定的一律留下來抓完整再判斷。"""
+    found: dict[str, tuple[str, str]] = {}
+    if rows.empty:
+        return found
+    brokers, broker_values = pd.factorize(rows["broker"].astype(str))
+    issuers, issuer_values = pd.factorize(contracts["issuer"])
+    width = len(issuer_values)
+    turnover = np.bincount(brokers * width + issuers[rows["contract"].to_numpy(dtype=np.int64)],
+                           weights=(rows["buy_amt"] + rows["sell_amt"]).to_numpy(dtype=float),
+                           minlength=len(broker_values) * width).reshape(-1, width)
+    active = rows.groupby(brokers)["day_no"].nunique().to_numpy()
+    makers = classify_market_makers(
+        {"issuers": issuer_values, "issuer_turnover": turnover,
+         "warrants_per_day": np.bincount(brokers) / np.maximum(active, 1)},
+        dict(enumerate(broker_values)), names, own_share=HQ_OWN_SHARE * 2, top_share=MM_TOP_ISSUER_SHARE * 1.2,
+        per_day_limit=MM_WARRANTS_PER_DAY * 1.2)
+    for number, reason in makers.items():
+        found[broker_values[number]] = ("造市", f"{note}：{reason}")
+    known = events[[has_next(b, d) for b, d in zip(events["broker"], events["day_no"])]] if len(events) else events
+    for broker, part in known.groupby("broker"):
+        fast = int((part["sold_next"] >= OVERNIGHT_SOLD_SHARE).sum())
+        if broker not in found and wilson_low(fast, len(part)) > OVERNIGHT_BRANCH_RATE:
+            found[broker] = ("隔日沖", f"{note}：{len(part)} 次買進有 {fast} 次隔天就賣掉一半以上")
+    return found
+
+
+def pick_branches(events: pd.DataFrame) -> list[str]:
     """最常大額買進的前幾名；買得少但曾單日買很大的另外補上，不讓「大額少量」被漏掉。"""
-    picked = activity["broker"].head(MAX_BRANCHES).tolist()
-    rest = activity.iloc[MAX_BRANCHES:]
-    large = rest[rest["max"] >= BIG_EVENT_AMOUNT].sort_values(["max", "broker"], ascending=[False, True])
-    return picked + large["broker"].head(MAX_LARGE_BRANCHES).tolist()
+    table = events.groupby("broker")["amount"].agg(["size", "max", "sum"]).reset_index()
+    often = table[table["size"] >= SURVEY_MIN_EVENTS].sort_values(
+        ["size", "sum", "broker"], ascending=[False, False, True])["broker"].head(MAX_BRANCHES or len(table)).tolist()
+    large = table[(table["max"] >= BIG_EVENT_AMOUNT) & ~table["broker"].isin(often)]
+    return often + large.sort_values(["max", "broker"], ascending=[False, True])["broker"].head(MAX_LARGE_BRANCHES).tolist()
 
 
-def download_all(store: BranchStore, gate: QuotaGate, expected: list[str], traders: dict[str, str],
-                 load_contracts: Callable[[], pd.DataFrame]) -> Optional[dict[str, Any]]:
-    """依序：發行商總公司每天 → 全部分點抽查 → 選出的分點每天。沒查完回傳 None。"""
+def is_published(gate: QuotaGate, day: str, offices: list[str]) -> bool:
+    """發行商總公司幾乎每天都有交易；全部沒有資料代表那天還沒發布。"""
+    since = time.monotonic()
+    for code in offices:
+        while True:
+            try:
+                if ask_branch(gate, day, code):
+                    return True
+                break
+            except base.FinMindQuotaExceeded as exc:      # 下一次查詢會先暫停再試
+                if time.monotonic() - since > QUOTA_PATIENCE_SECONDS:
+                    raise StopDownload(f"{exc}，等了很久仍沒有恢復") from None
+    return False
+
+
+def make_fetch(store: BranchStore, gate: QuotaGate) -> Callable[[Iterable[tuple[str, str]], str], bool]:
+    """只查還沒查過的；這一輪已經失敗兩次的留到下次再補。指定重抓的日期在這一輪重查一次。"""
     forced = {base.iso_date(x) for x in re.split(r"[,，\s]+", FORCE_REDOWNLOAD_DATES) if base.iso_date(x)}
-    started_with = dict(store.asked)
+    before = dict(store.asked)
 
-    def waiting(days: Iterable[str], brokers: Iterable[str]) -> list[tuple[str, str]]:
-        """還沒查過的；指定重抓的日期只在這一輪重查一次。"""
-        brokers = list(brokers)
-        return [(d, b) for d in days for b in brokers
-                if (d, b) not in store.asked or (d in forced and store.asked[(d, b)] == started_with.get((d, b)))]
+    def fetch(pairs: Iterable[tuple[str, str]], label: str) -> bool:
+        return fetch_pairs(store, gate, [p for p in dict.fromkeys(pairs) if p not in store.failed and (
+            p not in store.asked or (p[0] in forced and store.asked[p] == before.get(p)))], label)
 
-    # 1. 發行商總公司幾乎是每筆權證成交的對手，抓完整才有每檔權證每天的市價，也能確認哪天有開盤
-    offices = [code for code, name in traders.items() if head_office_issuer(name)]
-    pairs = waiting(expected, offices)
-    known = set(pairs)
-    for day in expected[-5:]:                # 最近幾天可能只是還沒發布，整天都空就再問一次
-        if not any(store.count(day, b) for b in offices):
-            pairs += [(day, b) for b in offices if (day, b) not in known]
-    if not fetch_pairs(store, gate, pairs, "發行商總公司（每天）"):
-        return None
-    market = [d for d in expected if any(store.count(d, b) for b in offices)]
+    return fetch
 
-    # 2. 抽查：固定每隔幾天抽一天，全部分點都查；前幾個抽查日完全沒有權證交易的就不再查
-    opened = set(market)
-    survey = [d for i, d in enumerate(expected) if i % SURVEY_EVERY == SURVEY_EVERY // 2 and d in opened]
-    others = [code for code in traders if code not in set(offices)]
-    first = survey[::8]
-    if not fetch_pairs(store, gate, waiting(first, others), "全部分點抽查（第一輪）"):
-        return None
-    active = [b for b in others if any(store.count(d, b) for d in first)]
-    if not fetch_pairs(store, gate, waiting(survey, active), "全部分點抽查（第二輪）"):
+
+def survey_branches(store: BranchStore, fetch: Callable[..., bool], expected: list[str], recent: list[str],
+                    traders: dict[str, str], contracts: pd.DataFrame) -> Optional[dict[str, Any]]:
+    """第 1～4 步：市價、抽查、剔除造市與隔日沖，其餘查最近一年每一天。沒查完回傳 None。"""
+    def load(brokers: Iterable[str], days: Iterable[str]) -> pd.DataFrame:
+        return prepare_rows(store.load(brokers, days), contracts, expected)
+
+    def has_next(broker: str, day_no: int) -> bool:
+        return day_no + 1 < len(expected) and (expected[day_no + 1], broker) in store.asked
+
+    # 1. 市價：整日股價表一天查一次。先試兩天，裡面沒有權證的話，最後改成逐檔權證查
+    probe = [(expected[len(expected) // 2], MARKET), (expected[len(expected) // 3], MARKET)]
+    try:
+        if not fetch(probe, "1/5 測試整日市價"):
+            return None
+    except StopDownload as exc:
+        print(f"  整日股價表不能用（{exc}），改成最後逐檔查。", flush=True)
+    whole_day = any(store.count(*pair) for pair in probe)
+    if whole_day and not fetch(((d, MARKET) for d in expected), "1/5 每天的權證市價"):
         return None
 
-    # 3. 選出的分點，每一天都查
-    contracts = load_contracts()
-    activity = survey_activity(store, active, survey, contracts)
-    picked = pick_branches(activity)
-    if picked:
-        last = int(activity["size"].iloc[min(len(activity), MAX_BRANCHES) - 1])
-        print(f"  抽查 {len(survey)} 天｜有權證交易 {len(active):,} 家｜有大額買進 {len(activity):,} 家"
-              f"｜完整統計 {len(picked):,} 家｜名單最後一名抽查到 {last} 次大額買進", flush=True)
-    if not fetch_pairs(store, gate, waiting(market, picked), f"選出的 {len(picked)} 家分點（每天）"):
+    # 2. 抽查：小額分點查 12 天就停，其他查 36 天左右。
+    #    抽哪幾天從資料起始日固定數，以後重跑只要查新的日子，不會整批換掉
+    start = expected.index(recent[0])
+    survey = [d for i, d in enumerate(expected) if i >= start and i % SURVEY_EVERY == SURVEY_EVERY // 2]
+    first = [d for i, d in enumerate(expected) if i >= start and i % (SURVEY_EVERY * 3) == SURVEY_EVERY // 2]
+    if not fetch(((d, b) for d in first for b in traders), "2/5 全部分點抽查"):
         return None
-    allowed = len(market) * MAX_MISSING_DAY_PCT / 100
-    broken = [b for b in offices + picked if sum((d, b) not in store.asked for d in market) > allowed]
-    return {"market": market, "survey": survey, "offices": offices, "others": others, "active": active,
-            "activity": activity, "picked": picked, "broken": broken, "contracts": contracts}
+    active = sorted(buying_events(load(traders, first), contracts, traders, SURVEY_SMALL_AMOUNT)["broker"].unique())
+    if not fetch(((d, b) for d in survey for b in active), "2/5 有在買權證的分點加抽"):
+        return None
+
+    # 3. 抽到大額買進的，再看隔一個交易日有沒有賣掉
+    events = buying_events(load(active, survey), contracts, traders, EVENT_MIN_AMOUNT)
+    after = [(expected[d + 1], b) for b, d in zip(events["broker"], events["day_no"]) if d + 1 < len(expected)]
+    if not fetch(after, "3/5 確認是不是隔日沖"):
+        return None
+    rows = load(active, sorted({*survey, *(d for d, _ in after)}))
+    numbers = {expected.index(d) for d in survey}
+    events = buying_events(rows, contracts, traders, EVENT_MIN_AMOUNT)
+    events = events[events["day_no"].isin(numbers)]
+    seen = set(events["broker"])
+    dropped = screen_branches(rows[rows["day_no"].isin(numbers)], events, has_next, contracts, traders,
+                              f"抽查 {len(survey)} 天")
+    picked = pick_branches(events[~events["broker"].isin(dropped)])
+    print(f"  全部 {len(traders):,} 家｜有在買權證 {len(active):,} 家｜抽到大額買進 {len(seen):,} 家"
+          f"｜已確定造市或隔日沖 {len(dropped):,} 家｜進入下一步 {len(picked):,} 家", flush=True)
+
+    # 4. 剩下的全部查最近一年；先查較近的一半，已經能確定隔日沖、造市或次數太少的就停
+    half = recent[len(recent) // 2:]
+    if not fetch(((d, b) for d in half for b in picked), f"4/5 {len(picked)} 家最近半年"):
+        return None
+    rows = load(picked, half)
+    events = buying_events(rows, contracts, traders, EVENT_MIN_AMOUNT)
+    found = screen_branches(rows, events, has_next, contracts, traders, "最近半年")
+    trades, largest = count_trades(events), events.groupby("broker")["amount"].median()
+    for broker in picked:
+        if broker not in found and trades.get(broker, 0) < HALFWAY_TRADES and largest.get(broker, 0) < BIG_EVENT_AMOUNT:
+            found[broker] = ("次數不足", f"最近半年只有 {trades.get(broker, 0)} 次大額買進")
+    dropped.update(found)
+    kept = [b for b in picked if b not in found]
+    if not fetch(((d, b) for d in recent for b in kept), f"4/5 {len(kept)} 家再往前半年"):
+        return None
+    return {"survey": survey, "active": active, "picked": kept, "dropped": dropped, "whole_day": whole_day,
+            "sampled": len(seen), "skipped": len(seen - set(dropped) - set(picked))}
+
+
+def complete_branches(store: BranchStore, brokers: list[str], days: list[str]) -> list[str]:
+    """缺的日期不超過 1% 的分點；太多分點不完整就停止。"""
+    allowed = len(days) * MAX_MISSING_DAY_PCT / 100
+    good = [b for b in brokers if sum((d, b) not in store.asked for d in days) <= allowed]
+    if len(brokers) - len(good) > len(brokers) * 0.05:
+        raise RuntimeError(f"有 {len(brokers) - len(good)} 家分點的資料不完整，不產出統計；再跑一次會補查")
+    return good
 
 
 def daily_path(day: str) -> Path:
@@ -464,16 +614,41 @@ def save_daily(frame: pd.DataFrame, day: str) -> None:
     frame[DAILY_COLUMNS].to_parquet(daily_path(day), index=False, compression="zstd")
 
 
-def build_daily(store: BranchStore, brokers: list[str], days: list[str]) -> None:
-    """把分批資料整理成「每天一份」，給後面的統計使用。"""
+def build_daily(store: BranchStore, brokers: Iterable[str], days: list[str],
+                full: Optional[set[str]] = None, split_day: str = "") -> None:
+    """把分批資料整理成「每天一份」。有給 full 時，其他分點只放 split_day 之後的資料。"""
+    for old in DAILY_DIR.glob("*.parquet"):
+        old.unlink()
     frame = store.load(brokers, days)
-    order = np.argsort(frame["day"].cat.codes.to_numpy(), kind="stable")
-    frame = frame.iloc[order]
+    if full is not None:
+        early = frame["day"].astype(str) < split_day
+        frame = frame[~early | frame["broker"].astype(str).isin(full)]
+    frame = frame.iloc[np.argsort(frame["day"].cat.codes.to_numpy(), kind="stable")]
     codes = frame["day"].cat.codes.to_numpy()
     for number, day in enumerate(frame["day"].cat.categories):
-        left, right = np.searchsorted(codes, number), np.searchsorted(codes, number, side="right")
-        part = frame.iloc[left:right]
+        part = frame.iloc[np.searchsorted(codes, number):np.searchsorted(codes, number, side="right")]
         save_daily(part.assign(broker=part["broker"].astype(object)), str(day))
+
+
+def market_prices(store: BranchStore, gate: QuotaGate, lots: pd.DataFrame, contracts: pd.DataFrame,
+                  days: list[str], last_day: str, whole_day: bool) -> np.ndarray:
+    """沒賣完的權證每天的市場均價（成交金額 ÷ 成交量）。"""
+    needed = np.unique(lots.loc[lots["left"] > 0, "contract"].to_numpy(dtype=np.int64))
+    table = contracts.iloc[needed][["code", "list_date", "end_date"]].assign(contract=needed)
+    if whole_day:
+        frame = store.load([MARKET], days)
+    else:
+        pairs = [(last_day if end > last_day else end, SINGLE + code)
+                 for code, end in zip(table["code"], table["end_date"])]
+        if not fetch_pairs(store, gate, [p for p in dict.fromkeys(pairs) if p not in store.asked], "沒賣完的權證市價"):
+            raise TimeUp()
+        frame = store.load([p[1] for p in pairs], days)
+    frame = frame[frame["code"].isin(set(table["code"]))].drop_duplicates(["day", "code"], keep="last")
+    frame = frame.assign(day=frame["day"].astype(str)).merge(table, on="code")
+    frame = frame[(frame["day"] >= frame["list_date"]) & (frame["day"] <= frame["end_date"])]
+    order = {day: i for i, day in enumerate(days)}
+    return np.column_stack([frame["contract"].to_numpy(dtype=float), frame["day"].map(order).to_numpy(dtype=float),
+                            frame["buy_amt"].to_numpy(dtype=float) / frame["buy_qty"].to_numpy(dtype=float)])
 
 
 # ---------------------------------------------------------------- 權證主檔
@@ -585,14 +760,15 @@ class DayReader:
         return frame[contract >= 0], frame[contract < 0]
 
 
-def collect_events(days: list[str], contracts: pd.DataFrame, names: dict[str, str]) -> dict[str, Any]:
+def collect_events(days: list[str], contracts: pd.DataFrame, names: dict[str, str],
+                   starts: Optional[dict[str, str]] = None) -> dict[str, Any]:
     """第一次掃描：找出所有事件，並累計各分點的成交結構與每日均價。"""
     reader = DayReader(contracts)
     is_call = contracts["is_call"].to_numpy(dtype=bool)
     targets, target_values = pd.factorize(contracts["target"])
     issuers, issuer_values = pd.factorize(contracts["issuer"])
     issuer_id = {name: i for i, name in enumerate(issuer_values) if name}      # 看不出發行商的不可當成自家權證
-    listed_before = (contracts["list_date"] < days[0]).to_numpy(dtype=bool)
+    listed = pd.to_datetime(contracts["list_date"]).to_numpy(dtype="datetime64[D]")
     lots, prices = [], []
     broker_slots, issuer_count = 20_000, len(issuer_values)      # 分點編號上限遠大於實際家數
     issuer_turnover = np.zeros(broker_slots * issuer_count)
@@ -640,7 +816,8 @@ def collect_events(days: list[str], contracts: pd.DataFrame, names: dict[str, st
             print(f"  找事件：{index + 1:,}/{len(days):,} 天", flush=True)
         if part.empty:
             continue
-        old = listed_before[part["contract"].to_numpy()]
+        begins = np.array([(starts or {}).get(code, days[0]) for code in reader.brokers], dtype="datetime64[D]")
+        old = listed[part["contract"].to_numpy()] < begins[part["broker"].to_numpy()]
         flagged = part.assign(old=old).groupby(["broker", "target"])["old"].transform("any")
         too_old += int(part.loc[flagged].drop_duplicates(["broker", "target"]).shape[0])
         part = part[~flagged]
@@ -898,8 +1075,9 @@ def adjust_for_many(values: np.ndarray) -> np.ndarray:
     return result
 
 
-def classify_market_makers(collected: dict[str, Any], codes: dict[int, str],
-                           names: dict[str, str]) -> dict[int, str]:
+def classify_market_makers(collected: dict[str, Any], codes: dict[int, str], names: dict[str, str],
+                           own_share: float = HQ_OWN_SHARE, top_share: float = MM_TOP_ISSUER_SHARE,
+                           per_day_limit: float = MM_WARRANTS_PER_DAY) -> dict[int, str]:
     issuer_values = list(collected["issuers"])
     reasons = {}
     for number, table in enumerate(collected["issuer_turnover"]):
@@ -909,20 +1087,22 @@ def classify_market_makers(collected: dict[str, Any], codes: dict[int, str],
         own = head_office_issuer(names.get(codes[number], ""))
         if own and own in issuer_values:
             share = table[issuer_values.index(own)] / total
-            if share >= HQ_OWN_SHARE:
+            if share >= own_share:
                 reasons[number] = f"發行商總公司，自家權證占成交 {share:.0%}"
                 continue
         known = np.array([bool(name) for name in issuer_values])
         top = float(np.where(known, table, 0).max() / total)
         per_day = collected["warrants_per_day"][number]
-        if top >= MM_TOP_ISSUER_SHARE and per_day >= MM_WARRANTS_PER_DAY:
+        if top >= top_share and per_day >= per_day_limit:
             reasons[number] = f"造市：單一發行商占成交 {top:.0%}，平均每天 {per_day:.0f} 檔"
     return reasons
 
 
 def summarize_brokers(events: pd.DataFrame, trades: pd.DataFrame, days: list[str], codes: dict[int, str],
-                      names: dict[str, str], market_makers: dict[int, str],
-                      target_labels: Callable[[int], str]) -> tuple[pd.DataFrame, dict[str, Any]]:
+                      names: dict[str, str], market_makers: dict[int, str], target_labels: Callable[[int], str],
+                      split_day: str = "", qualified: Optional[set[str]] = None,
+                      early_pool: Optional[set[str]] = None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """每個分點一列。比較基準只用合格分點；split_day 之前只有 early_pool 那組隨機分點能當基準。"""
     checked = events[events["has_next_day"]]
     overnight_rate = checked.groupby("broker")["overnight"].mean()
     median_amount = events.groupby("broker")["amount"].median()
@@ -930,7 +1110,15 @@ def summarize_brokers(events: pd.DataFrame, trades: pd.DataFrame, days: list[str
     overnight_branches = set(overnight_rate[overnight_rate >= OVERNIGHT_BRANCH_RATE].index)
 
     settled = trades[trades["matured"] & ~trades["unknown"]].copy()
-    in_pool = ~settled["broker"].isin(set(market_makers) | overnight_branches)
+    if qualified is None:
+        times = settled.groupby("broker").size()
+        members = set(times[times >= MIN_TRADES].index) - set(market_makers) - overnight_branches
+    else:
+        members = {number for number, code in codes.items() if code in qualified}
+    in_pool = settled["broker"].isin(members)
+    if early_pool is not None:
+        started = np.array([days[i] for i in settled["start"]])
+        in_pool &= (started >= split_day) | settled["broker"].map(codes).isin(early_pool)
     pool = settled[in_pool]
     month_total = pool.groupby("month")["win"].agg(["size", "sum"])
     own = pool.groupby(["broker", "month"])["win"].agg(["size", "sum"])
@@ -954,7 +1142,7 @@ def summarize_brokers(events: pd.DataFrame, trades: pd.DataFrame, days: list[str
 
     _, _, matured = horizon_table(days)
     last_matured = days[int(np.flatnonzero(matured)[-1])] if matured.any() else days[0]
-    recent_start = (pd.Timestamp(last_matured) - pd.DateOffset(months=RECENT_MONTHS)).strftime("%Y-%m-%d")
+    recent_start = split_day or days[0]
     unsettled = trades[trades["matured"] & trades["unknown"]].groupby("broker").size()
 
     rows = []
@@ -1009,43 +1197,68 @@ def summarize_brokers(events: pd.DataFrame, trades: pd.DataFrame, days: list[str
     table = pd.DataFrame(rows)
     if table.empty:
         raise RuntimeError("沒有任何事件，無法統計")
-    qualified = table.index[table["status"] == "合格"]
-    table["luck_adjusted"] = np.nan
-    if len(qualified):
-        table.loc[qualified, "luck_adjusted"] = adjust_for_many(table.loc[qualified, "luck"].to_numpy(dtype=float))
-    for i in qualified:
-        row, missing = table.loc[i], []
-        for label, text in (("early", "前段"), ("recent", "近一年")):
-            if row[f"{label}_trades"] < MIN_TRADES_EACH_PERIOD:
-                missing.append(f"{text}不到 {MIN_TRADES_EACH_PERIOD} 次")
-            else:
-                if row[f"{label}_excess"] <= 0:
-                    missing.append(f"{text}勝率沒贏過同期全體")
-                if row[f"{label}_ret"] <= 0:
-                    missing.append(f"{text}整體虧錢")
-        if row["luck_adjusted"] > MAX_LUCK_RATE:
-            missing.append("無法排除運氣")
-        table.at[i, "reason"] = "；".join(missing)
-        if not missing:
-            table.at[i, "status"] = "入榜"
     info = {"recent_start": recent_start, "last_matured": last_matured, "pool_trades": overall_size,
             "pool_rate": overall_wins / overall_size if overall_size else 0.0,
             "unknown_trades": int(unsettled.sum()), "settled_trades": len(settled)}
     return table, info
 
 
+def choose_finalists(table: pd.DataFrame) -> tuple[list[str], list[str]]:
+    """最近一年通過的分點，以及隨機抽出、和表現完全無關的比較組。沒通過的原因寫回 reason。"""
+    good = table[table["status"] == "合格"]
+    finalists = []
+    for i, row in good.iterrows():
+        missing = []
+        if row["excess"] <= 0:
+            missing.append("最近一年勝率沒贏過同期其他分點")
+        if row["ret_weighted"] <= 0:
+            missing.append("最近一年整體虧錢")
+        if row["luck"] > SCREEN_LUCK:
+            missing.append("最近一年看不出不是運氣")
+        table.at[i, "reason"] = "；".join(missing)
+        if not missing:
+            finalists.append(row["code"])
+    # 用代號算出的固定亂數排序：和表現無關，而且以後重跑大多還是同一批，不必重查
+    shuffled = sorted(good["code"], key=lambda code: hashlib.sha256(code.encode()).hexdigest())
+    return finalists, sorted(shuffled[:CONTROL_BRANCHES])
+
+
+def judge_finalists(final: pd.DataFrame, qualified_count: int) -> pd.DataFrame:
+    """兩段期間合計的運氣機率，和「所有合格分點」一起做多重比較；沒進到這一步的一律以 1 計。"""
+    luck = np.ones(max(qualified_count, len(final)))
+    luck[:len(final)] = final["luck"].fillna(1).to_numpy(dtype=float)
+    final = final.assign(luck_adjusted=adjust_for_many(luck)[:len(final)]).reset_index(drop=True)
+    for i, row in final.iterrows():
+        missing = []
+        if row.get("early_trades", 0) < MIN_TRADES_EARLY:
+            missing.append(f"前段期間不到 {MIN_TRADES_EARLY} 次")
+        for label, text in (("early", "前段期間"), ("recent", "最近一年")):
+            if row.get(f"{label}_trades", 0) > 0:
+                if row[f"{label}_excess"] <= 0:
+                    missing.append(f"{text}勝率沒贏過同期其他分點")
+                if row[f"{label}_ret"] <= 0:
+                    missing.append(f"{text}整體虧錢")
+        if row["status"] in ("造市", "隔日沖"):
+            missing.append(f"兩段合計屬於{row['status']}")
+        if row["luck_adjusted"] > MAX_LUCK_RATE:
+            missing.append("無法排除運氣")
+        final.at[i, "reason"] = "；".join(missing)
+        final.at[i, "status"] = "合格" if missing else "入榜"
+    return final
+
+
 # ---------------------------------------------------------------- Excel
 PERCENT, NUMBER, ONE = "0.0%", "#,##0", "0.0"
 MAIN_COLUMNS: list[tuple[str, str, Optional[str], int]] = [
     ("分點", "name", None, 18), ("代號", "code", None, 8), ("勝率", "win_rate", PERCENT, 8),
-    ("交易次數", "trades", NUMBER, 9), ("同期全體勝率", "expected", PERCENT, 13), ("高出全體", "excess", PERCENT, 10),
+    ("交易次數", "trades", NUMBER, 9), ("同期其他分點", "expected", PERCENT, 13), ("高出多少", "excess", PERCENT, 10),
     ("保守勝率", "wilson", PERCENT, 10), ("平均報酬", "ret_mean", PERCENT, 10), ("報酬中位數", "ret_median", PERCENT, 11),
     ("整體報酬", "ret_weighted", PERCENT, 10), ("平均賺", "gain_mean", PERCENT, 9), ("平均賠", "loss_mean", PERCENT, 9),
     ("賺賠比", "payoff", "0.00", 8), ("平均持有天數", "days_mean", ONE, 13), ("持有天數中位", "days_median", ONE, 13),
     ("滿兩個月沒賣完", "left_rate", PERCENT, 15), ("隔日沖比例", "overnight", PERCENT, 11),
     ("平均單筆(萬)", "amount_mean", "wan", 13), ("單筆中位(萬)", "amount_median", "wan", 13),
-    ("前段勝率", "early_rate", PERCENT, 10), ("前段次數", "early_trades", NUMBER, 9),
-    ("近一年勝率", "recent_rate", PERCENT, 11), ("近一年次數", "recent_trades", NUMBER, 11),
+    ("前段期間勝率", "early_rate", PERCENT, 11), ("前段期間次數", "early_trades", NUMBER, 11),
+    ("最近一年勝率", "recent_rate", PERCENT, 13), ("最近一年次數", "recent_trades", NUMBER, 13),
     ("買過幾檔股票", "targets", NUMBER, 13), ("買最多的股票", "top_targets", None, 30),
 ]
 
@@ -1081,59 +1294,64 @@ def write_sheet(book: Workbook, title: str, columns: list[tuple[str, str, Option
         sheet.auto_filter.ref = f"A1:{get_column_letter(len(columns))}{len(rows) + 1}"
 
 
-def write_excel(path: Path, table: pd.DataFrame, trades: pd.DataFrame, days: list[str], info: dict[str, Any],
-                checks: list[tuple[str, str]], target_labels: Callable[[int], str], sample: bool = False) -> None:
-    def pick(status: Iterable[str], order: list[str]) -> list[dict[str, Any]]:
-        part = table[table["status"].isin(list(status))]
-        return part.sort_values(order, ascending=False).to_dict("records")
+def write_excel(path: Path, first: dict[str, Any], final: dict[str, Any], days: list[str], notes: dict[str, Any],
+                checks: list[tuple[str, str]], sample: bool = False) -> None:
+    """first＝所有分點最近一年；final＝通過者兩段期間合計。"""
+    table, info = first["table"], first["info"]
 
-    listed = pick(["入榜"], ["wilson", "ret_weighted"])
+    def pick(source: pd.DataFrame, status: Iterable[str], order: list[str]) -> list[dict[str, Any]]:
+        part = source[source["status"].isin(list(status))]
+        return part.sort_values(order, ascending=False).to_dict("records") if len(part) else []
+
+    listed = pick(final["table"], ["入榜"], ["wilson", "ret_weighted"])
     for number, row in enumerate(listed, start=1):
         row["rank"] = number
-    qualified = pick(["入榜", "合格"], ["wilson", "ret_weighted"])
+    verdict = {row["code"]: "入榜" if row["status"] == "入榜" else row["reason"] for _, row in final["table"].iterrows()}
+    qualified = pick(table, ["合格"], ["wilson", "ret_weighted"])
     for row in qualified:
-        row["result"] = "入榜" if row["status"] == "入榜" else row["reason"]
-    large = pick(["大額少量"], ["amount_median"])
+        row["result"] = verdict.get(row["code"], row["reason"] or "前段期間資料不完整，無法驗證")
+    large = pick(table, ["大額少量"], ["amount_median"])
     for row in large:
         row["record"] = f"{row['wins']} 勝／{row['trades']} 次"
         row["note"] = "次數太少，只看買法" if row["trades"] < 10 else "次數偏少，僅供參考"
-    filtered = sorted(pick(["隔日沖", "造市", "次數不足"], ["trades"]), key=lambda r: r["status"])
-    count = table["status"].value_counts()
+    filtered = sorted(pick(table, ["隔日沖", "造市", "次數不足"], ["trades"]) + notes["early"], key=lambda r: r["status"])
+    count = Counter(table["status"]) + Counter(row["status"] for row in notes["early"])
 
     book = Workbook()
     book.remove(book.active)
     guide = book.create_sheet("說明")
     lines = [("全分點權證勝率統計" + ("（假資料範例，不是真實成績）" if sample else ""), ""), ("", "")]
     lines += [
-        ("資料期間", f"{days[0]} ～ {days[-1]}，共 {len(days):,} 個交易日"),
-        *info.get("coverage", []),
-        ("統計到哪天買進", f"{info['last_matured']}（之後買的還沒滿兩個月，不算）"),
-        ("前段／近一年分界", info["recent_start"]),
-        ("全體分點勝率", f"{info['pool_rate']:.1%}（{info['pool_trades']:,} 次交易，不含造市與隔日沖分點）"),
-        ("結果", f"入榜 {count.get('入榜', 0)}｜合格但未入榜 {count.get('合格', 0)}｜大額少量 {count.get('大額少量', 0)}"
-                 f"｜已過濾：隔日沖 {count.get('隔日沖', 0)}、次數不足 {count.get('次數不足', 0)}、造市 {count.get('造市', 0)}"),
+        ("資料期間", f"最近一年：{info['recent_start']} ～ {info['last_matured']} 買進的（輸贏看到 {days[-1]}）；"
+                     f"前段期間：{days[0]} 起，只用來驗證"),
+        ("統計哪些分點", notes["coverage"]),
+        ("最後兩個月", f"{info['last_matured']} 以後買的還沒滿兩個月，不算"),
+        ("合格分點整體勝率", f"{info['pool_rate']:.1%}（最近一年 {info['pool_trades']:,} 次交易）"),
+        ("結果", f"入榜 {len(listed)}｜合格 {len(qualified)}（含入榜）｜大額少量 {count['大額少量']}"
+                 f"｜已過濾：隔日沖 {count['隔日沖']}、次數不足 {count['次數不足']}、造市 {count['造市']}"),
         ("", ""), ("統一規則", "所有分點完全相同，沒有例外"),
         ("什麼算一筆", f"同分點、同一檔股票、同一天，認購權證淨買 {EVENT_MIN_AMOUNT / 1e4:,.0f} 萬以上"),
         ("連續加碼", f"{MERGE_GAP_DAYS} 個交易日內又買同一檔股票，合併算一次交易"),
         ("怎麼算輸贏", f"每筆買進都只看 {HORIZON_MONTHS} 個月：賣掉的用實際賣價，沒賣完的用滿 {HORIZON_MONTHS} 個月當時市價，先到期的用到期價"),
         ("賣出怎麼對應", "同一檔權證先買的先賣，小額買進也排進順序"),
         ("交易成本", f"手續費買賣各 {FEE_RATE:.4%}、賣出稅 {TAX_RATE:.1%}，扣完大於 0 才算贏"),
-        ("不算的權證", f"{days[0]} 以前上市的權證，因為看不到完整買賣"),
+        ("不算的權證", "在該分點資料起始日以前就上市的權證，因為看不到完整買賣"),
         ("", ""), ("過濾條件", ""),
         ("隔日沖", f"隔一個交易日就賣掉一半以上的買進，占全部買進 {OVERNIGHT_BRANCH_RATE:.0%} 以上 → 整個分點過濾"),
-        ("次數不足", f"少於 {MIN_TRADES} 次交易"),
+        ("次數不足", f"最近一年少於 {MIN_TRADES} 次交易"),
         ("大額少量", f"少於 {MIN_TRADES} 次，但單筆中位數 {BIG_EVENT_AMOUNT / 1e4:,.0f} 萬以上 → 保留在獨立分頁"),
         ("造市", f"發行商總公司自家權證占成交 {HQ_OWN_SHARE:.0%} 以上；或任何分點單一發行商占 {MM_TOP_ISSUER_SHARE:.0%} 以上且每天交易 {MM_WARRANTS_PER_DAY} 檔以上"),
         ("", ""), ("入榜條件", "全部都要符合"),
-        ("1", f"前段和近一年各至少 {MIN_TRADES_EACH_PERIOD} 次"),
-        ("2", "兩段期間的勝率都高於同月份的其他分點（和這次有完整統計的分點比）"),
-        ("3", "兩段期間整體都賺錢"),
-        ("4", f"排除運氣：同時比較所有分點後，名單裡預期靠運氣的比例不超過 {MAX_LUCK_RATE:.0%}"),
+        ("1", f"最近一年至少 {MIN_TRADES} 次，前段期間至少 {MIN_TRADES_EARLY} 次"),
+        ("2", "兩段期間的勝率都高於同月份的其他合格分點（前段期間和隨機抽出的合格分點比）"),
+        ("3", "兩段期間各自整體都賺錢"),
+        ("4", f"排除運氣：和所有合格分點一起比較後，名單裡預期靠運氣的比例不超過 {MAX_LUCK_RATE:.0%}"),
         ("", ""), ("欄位說明", ""),
         ("保守勝率", "考慮次數多寡後的勝率下限，次數越少扣越多；排名用這個"),
         ("賺賠比", "平均賺的幅度 ÷ 平均賠的幅度"),
         ("整體報酬", "全部投入金額加總後的報酬，買越多影響越大"),
         ("平均持有天數", f"日曆天；最多算到 {HORIZON_MONTHS} 個月"),
+        ("排行榜的數字", "兩段期間合計；「合格分點」「大額少量」「已過濾」都是最近一年，所有分點期間相同"),
     ]
     for number, (label, text) in enumerate(lines, start=1):
         guide.cell(number, 1, label).font = Font(name="Microsoft JhengHei", bold=True, size=14 if number == 1 else 11)
@@ -1156,13 +1374,16 @@ def write_excel(path: Path, table: pd.DataFrame, trades: pd.DataFrame, days: lis
         ("交易次數", "trades", NUMBER, 10), ("隔日沖比例", "overnight", PERCENT, 11),
         ("平均持有天數", "days_mean", ONE, 13), ("單筆中位(萬)", "amount_median", "wan", 13)], filtered)
 
-    show = table[table["status"].isin(["入榜", "大額少量"])].set_index("broker")["name"].to_dict()
-    detail = trades[trades["broker"].isin(show) & trades["matured"]].sort_values(["broker", "start"])
-    detail_rows = [{
-        "name": show[t.broker], "target": target_labels(t.target), "start": days[t.start], "last": days[t.last],
-        "buys": t.buys, "cost": t.cost, "ret": None if t.unknown else t.ret,
-        "result": "無法估價，未計入" if t.unknown else ("勝" if t.win else "敗"), "days": t.days, "left": t.left_share,
-    } for t in detail.itertuples(index=False)]
+    detail_rows = []
+    for result, status in ((final, "入榜"), (first, "大額少量")):
+        part, labels = result["table"], result["target_labels"]
+        show = part[part["status"] == status].set_index("broker")["name"].to_dict() if len(part) else {}
+        trades = result["trades"]
+        for t in trades[trades["broker"].isin(show) & trades["matured"]].sort_values(["broker", "start"]).itertuples(index=False):
+            detail_rows.append({
+                "name": show[t.broker], "target": labels(t.target), "start": result["days"][t.start],
+                "last": result["days"][t.last], "buys": t.buys, "cost": t.cost, "ret": None if t.unknown else t.ret,
+                "result": "無法估價，未計入" if t.unknown else ("勝" if t.win else "敗"), "days": t.days, "left": t.left_share})
     write_sheet(book, "交易明細", [
         ("分點", "name", None, 18), ("股票", "target", None, 16), ("首次買進", "start", None, 12),
         ("最後加碼", "last", None, 12), ("買進天數", "buys", NUMBER, 9), ("投入(萬)", "cost", "wan", 11),
@@ -1199,10 +1420,12 @@ def protect_excel(path: Path, password: str) -> None:
 # ---------------------------------------------------------------- 主流程
 def analyse(days: list[str], contracts: pd.DataFrame, names: dict[str, str],
             close_loader: Callable[[str, str], Optional[float]],
-            collected: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+            collected: Optional[dict[str, Any]] = None,
+            price_loader: Optional[Callable[[pd.DataFrame], np.ndarray]] = None, **options: Any) -> dict[str, Any]:
     collected = collected or collect_events(days, contracts, names)
     lots, oversold_pct = match_sales(days, collected)
-    lots = value_leftovers(lots, days, contracts, collected["prices"], close_loader)
+    prices = price_loader(lots) if price_loader else collected["prices"]
+    lots = value_leftovers(lots, days, contracts, prices, close_loader)
     events, trades = build_trades(lots, days)
     codes = {number: code for code, number in collected["reader"].brokers.items()}
     market_makers = classify_market_makers(collected, codes, names)
@@ -1213,9 +1436,9 @@ def analyse(days: list[str], contracts: pd.DataFrame, names: dict[str, str],
         code = str(target_values[int(number)])
         return f"{code} {title.get(code) or ''}".strip()
 
-    table, info = summarize_brokers(events, trades, days, codes, names, market_makers, target_labels)
+    table, info = summarize_brokers(events, trades, days, codes, names, market_makers, target_labels, **options)
     info.update(oversold_pct=oversold_pct, lots=lots, methods=lots["method"].value_counts().to_dict())
-    return {"table": table, "trades": trades, "events": events, "info": info, "collected": collected,
+    return {"table": table, "trades": trades, "events": events, "info": info, "collected": collected, "days": days,
             "target_labels": target_labels}
 
 
@@ -1236,74 +1459,115 @@ def main() -> int:
     elif gate.limit < SPONSOR_HOURLY_LIMIT:
         raise StopDownload(f"這組 FinMind 金鑰每小時只能查 {gate.limit:,} 次，不是 Sponsor；"
                            "請確認 GitHub 設定的金鑰是付費帳號的，而且沒有過期")
-    expected = [d for d in base.trading_dates() if START_DAY <= d < today]      # 今天的資料可能還沒發布完
-    if not expected:
-        raise RuntimeError("找不到任何交易日")
+    calendar = [d for d in base.trading_dates() if START_DAY <= d < today]      # 今天的資料可能還沒發布完
     info_frame = base.fetch_dataset("TaiwanSecuritiesTraderInfo", cache=True)
     traders = {broker_code(c): str(n or "").strip() for c, n in
                zip(info_frame["securities_trader_id"], info_frame["securities_trader"]) if broker_code(c)}
     store = BranchStore()
-
-    def load_contracts() -> pd.DataFrame:
-        print("【權證主檔】", flush=True)
-        return build_contracts(base.build_warrant_identity_index(), base.build_warrant_contract_index())
-
-    plan = download_all(store, gate, expected, traders, load_contracts)
-    if plan is None:
+    try:
+        return build_report(store, gate, calendar, traders, started)
+    except TimeUp:
         if not store.added:
-            raise StopDownload("這一輪沒有查到任何新資料，先停止，避免一直重跑")
+            raise StopDownload("這一輪沒有查到任何新資料，先停止，避免一直重跑") from None
         print(f"⏸️ 時間到，這一輪查了 {store.added:,} 次，都已存好；再跑一次會接著查。", flush=True)
         return EXIT_CONTINUE
 
-    days, contracts, picked = plan["market"], plan["contracts"], plan["picked"]
-    if not days or not picked:
-        raise RuntimeError("沒有任何可以統計的資料")
-    missing = sorted(set(expected[:expected.index(days[-1]) + 1]) - set(days))
-    if len(missing) / len(expected) * 100 > MAX_MISSING_DAY_PCT:
-        raise RuntimeError(f"缺少 {len(missing)} 個交易日，超過 {MAX_MISSING_DAY_PCT:g}%，不產出統計："
-                           + "、".join(missing[:20]))
-    broken = set(plan["broken"])
-    if len(broken) > len(plan["offices"] + picked) * 0.05:
-        raise RuntimeError(f"有 {len(broken)} 家分點的資料不完整，不產出統計；再跑一次會補查")
+
+def build_report(store: BranchStore, gate: QuotaGate, calendar: list[str], traders: dict[str, str], started: float) -> int:
+    frozen = LAST_DAY_PATH.read_text(encoding="utf-8").strip() if CONTINUED and LAST_DAY_PATH.exists() else ""
+    if frozen in calendar:                    # 自動接續時固定用同一個最後日期，才不會每輪換一批抽查日
+        calendar = calendar[:calendar.index(frozen) + 1]
+    else:
+        offices = [code for code, name in traders.items() if head_office_issuer(name)]
+        for _ in range(3):                    # 最後一天還沒發布就先不算
+            if is_published(gate, calendar[-1], offices):
+                break
+            calendar.pop()
+    if len(calendar) < 100:
+        raise RuntimeError(f"只有 {len(calendar)} 個交易日，不夠統計")
+    LAST_DAY_PATH.write_text(calendar[-1], encoding="utf-8")
+
+    def months_back(months: int) -> str:
+        return (pd.Timestamp(calendar[-1]) - pd.DateOffset(months=months)).strftime("%Y-%m-%d")
+
+    split_day = next(d for d in calendar if d >= months_back(RECENT_MONTHS + HORIZON_MONTHS))
+    days = calendar
+    recent, early = [d for d in days if d >= split_day], [d for d in days if d < split_day]
+    print("【權證主檔】", flush=True)
+    contracts = build_contracts(base.build_warrant_identity_index(), base.build_warrant_contract_index())
+    fetch = make_fetch(store, gate)
+    plan = survey_branches(store, fetch, days, recent, traders, contracts)
+    if plan is None:
+        raise TimeUp()
     names = {**traders, **{code: value[0] for code, value in store.names.items()}}
-    for old in DAILY_DIR.glob("*.parquet"):
-        old.unlink()
-    build_daily(store, [b for b in plan["offices"] + picked if b not in broken], days)
-    print("【統計】", flush=True)
-    collected = collect_events(days, contracts, names)
+
+    def calculate(period: list[str], collected: dict[str, Any], **options: Any) -> dict[str, Any]:
+        return analyse(period, contracts, names, load_underlying_close, collected, lambda lots: market_prices(
+            store, gate, lots, contracts, period, days[-1], plan["whole_day"]), **options)
+
+    print("【統計最近一年】", flush=True)
+    picked = complete_branches(store, plan["picked"], recent)
+    if not picked:
+        raise RuntimeError("沒有任何可以統計的分點")
+    missing = [d for d in recent if not any(store.count(d, b) for b in picked)]
+    if len(missing) / len(recent) * 100 > MAX_MISSING_DAY_PCT:
+        raise RuntimeError(f"缺少 {len(missing)} 個交易日，超過 {MAX_MISSING_DAY_PCT:g}%，不產出統計：" + "、".join(missing[:20]))
+    build_daily(store, picked, recent)
+    collected = collect_events(recent, contracts, names)
     unmatched = collected["unmatched_amount"] / collected["total_amount"] * 100
     if unmatched > MAX_UNMATCHED_AMOUNT_PCT:
         raise RuntimeError(f"有 {unmatched:.2f}% 的成交金額對不到標的，超過 {MAX_UNMATCHED_AMOUNT_PCT:g}%，不產出統計")
-    result = analyse(days, contracts, names, load_underlying_close, collected)
-    info = result["info"]
-    activity = plan["activity"]
-    info["coverage"] = [
-        ("統計哪些分點", f"每 {SURVEY_EVERY} 個交易日抽一天，先查全部 {len(traders):,} 家；再把最常大額買進的 {len(picked)} 家，"
-                        "每一天都查完整。選的時候只看買多買少，不看賺賠"),
-    ]
+    first = calculate(recent, collected)
+    finalists, control = choose_finalists(first["table"])
+    qualified = first["table"].loc[first["table"]["status"] == "合格", "code"].tolist()
+    print(f"  合格 {len(qualified):,} 家｜最近一年通過、要往前驗證 {len(finalists):,} 家｜隨機比較組 {len(control):,} 家", flush=True)
+
+    final: dict[str, Any] = {"table": first["table"].iloc[0:0], "trades": first["trades"].iloc[0:0],
+                             "target_labels": first["target_labels"], "days": days}
+    if finalists:
+        full = sorted({*finalists, *control})
+        if not fetch(((d, b) for d in early for b in full), f"5/5 {len(full)} 家前段期間"):
+            raise TimeUp()
+        full = complete_branches(store, full, early)
+        print("【驗證前段期間】", flush=True)
+        build_daily(store, qualified, days, set(full), split_day)
+        starts = {code: days[0] if code in set(full) else split_day for code in qualified}
+        final = calculate(days, collect_events(days, contracts, names, starts), split_day=split_day,
+                          qualified=set(qualified), early_pool=set(control) & set(full))
+        table = final["table"]
+        final["table"] = judge_finalists(table[table["code"].isin(set(finalists) & set(full))], len(qualified))
+
+    info = first["info"]
+    notes = {
+        "early": [{"name": names.get(code, code), "code": code, "status": status, "reason": reason}
+                  for code, (status, reason) in plan["dropped"].items()],
+        "coverage": f"先抽查全部 {len(traders):,} 家，剔除造市、隔日沖和很少大額買進的（只看買賣行為，不看賺賠）；"
+                    f"剩下 {len(picked)} 家全部統計最近一年；通過的 {len(finalists)} 家再往前查到 {days[0]} 驗證",
+    }
     checks = [
-        ("抽查", f"{len(plan['survey'])} 天｜全部 {len(traders):,} 家（含發行商總公司 {len(plan['offices'])} 家）"
-                f"｜有權證交易 {len(plan['active']):,} 家｜抽查到大額買進 {len(activity):,} 家"),
-        ("有大額買進但沒有完整統計", f"{len(activity) - len(picked):,} 家（抽查到的大額買進次數較少，排在名單之後；"
-                              f"名單最後一名抽查 {len(plan['survey'])} 天中有 "
-                              f"{int(activity['size'].iloc[min(len(activity), MAX_BRANCHES) - 1])} 次）"),
-        ("資料不完整而排除的分點", "無" if not broken else f"{len(broken)} 家"),
+        ("抽查", f"最近一年抽 {len(plan['survey'])} 天｜全部 {len(traders):,} 家｜有在買權證 {len(plan['active']):,} 家"
+                f"｜抽到大額買進 {plan['sampled']:,} 家"),
+        ("抽到大額買進但沒有往下查", f"{plan['skipped']:,} 家（{len(plan['survey'])} 天裡抽到不到 {SURVEY_MIN_EVENTS} 次，"
+                               f"一整年很難滿 {MIN_TRADES} 次" + (f"；或排在前 {MAX_BRANCHES} 名之後）" if MAX_BRANCHES else "）")),
+        ("前段期間的比較基準", f"隨機抽 {len(control)} 家合格分點，和表現無關"),
+        ("權證市價來源", "整日股價表" if plan["whole_day"] else "逐檔權證股價"),
+        ("資料不完整而排除的分點", f"{len(plan['picked']) - len(picked)} 家"),
         ("缺少的交易日", "無" if not missing else f"{len(missing)} 天：" + "、".join(missing)),
         ("對不到標的的成交金額", f"{unmatched:.2f}%（大額買進 {len(collected['unmatched_pairs']):,} 組未計入）"),
         ("無效資料列", f"{store.invalid:,} 列已略過"),
-        ("賣出多於已知買進", f"{info['oversold_pct']:.2f}%（越接近 0 代表買賣紀錄越完整）"),
+        ("賣出多於已知買進", f"{info['oversold_pct']:.2f}%（資料起始日以前買的會算在這裡）"),
         ("太早上市而未計入", f"{collected['too_old_events']:,} 筆買進"),
         ("無法估價而未計入", f"{info['unknown_trades']:,} 次交易（已計入 {info['settled_trades']:,} 次）"),
         ("結算方式（買進明細筆數）", "、".join(f"{k} {v:,}" for k, v in info["methods"].items())),
         ("程式版本", PROGRAM_VERSION),
     ]
     path = base.OUTPUT_DIR / f"all_broker_winrate_{days[-1].replace('-', '')}.xlsx"
-    write_excel(path, result["table"], result["trades"], days, info, checks, result["target_labels"])
+    write_excel(path, first, final, days, notes, checks)
     if EXCEL_PASSWORD:
         protect_excel(path, EXCEL_PASSWORD)
-    counts = result["table"]["status"].value_counts().to_dict()
-    print(f"✅ 完成｜{days[0]}～{days[-1]}｜" + "｜".join(f"{k} {v}" for k, v in counts.items())
-          + f"｜{(time.monotonic() - started) / 60:.1f} 分鐘", flush=True)
+    counts = Counter(first["table"]["status"])
+    print(f"✅ 完成｜{days[0]}～{days[-1]}｜入榜 {int((final['table']['status'] == '入榜').sum()) if len(final['table']) else 0}｜"
+          + "｜".join(f"{k} {v}" for k, v in counts.items()) + f"｜{(time.monotonic() - started) / 60:.1f} 分鐘", flush=True)
     return 0
 
 
