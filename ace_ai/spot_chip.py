@@ -23,6 +23,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 import pandas as pd
 
 import local_market_cache
+import request_runtime
 import spot_history
 import warrant_ai_tools as tools
 
@@ -1032,7 +1033,9 @@ def build_report(stock_code: str, mode: str = "full", now: Optional[datetime] = 
     if mode == "full" and fetch_source is open_source:
         # 第一次查：一年分點同步補齊才出圖（已齊的股票只讀狀態表）；不算進下面 70 日的等待預算。
         # 測試注入的假來源不走這段，避免單元測試真的去排一年抓取。
-        ensure_year(stock_code, now)
+        # 補資料的時間不算進整題 50 秒期限（實測要 38～67 秒，原本常常剛補完就被判逾時）；最多多給補資料上限＋15 秒抓一年日K
+        with request_runtime.paused(YEAR_SYNC_BUDGET + 15):
+            ensure_year(stock_code, now)
     t0 = time.perf_counter()
     dates, today_state = calendar if calendar is not None else candidate_dates(now)
     if not dates:

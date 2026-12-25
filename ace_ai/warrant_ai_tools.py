@@ -6999,6 +6999,7 @@ def get_market_breadth() -> Dict[str, Any]:
     # 收盤後本地底庫通常還沒有今天的日K，直接拿會變成昨天的漲跌；
     # 交易日 09:00～20:00 一律用即時報價（收盤後取到的就是今天的收盤價）。
     live = stock_live_quotes() and now.weekday() < 5 and 9 * 60 <= minutes <= 20 * 60
+    today = _fmt_date(now)
     result: Dict[str, Any] = {}
     if live:
         sectors: List[Dict[str, Any]] = []
@@ -7037,6 +7038,8 @@ def get_market_breadth() -> Dict[str, Any]:
                 overview = get_stock_overview(code)
             except Exception:
                 continue
+            if overview.get("data_date", today) != today:
+                continue      # 平日休市（國定假日、颱風假）或報價中斷：這是前一個交易日的收盤，不能當成今天的
             pct = _num(overview.get("change_pct"))
             if pct is None:
                 continue
@@ -7090,6 +7093,7 @@ def get_market_breadth() -> Dict[str, Any]:
         heavy_sorted = sorted(heavy_pairs, key=lambda x: -x[1])
         result = {
             "basis": "收盤資料", "time": "",
+            "data_date": max((str((info or {}).get("date") or "") for info in changes_map.values()), default=""),
             "taiex_change_pct": None, "tpex_change_pct": None,
             "heavyweight_sample": len(heavy_values),
             "heavyweight_median_pct": round(heavy_values[len(heavy_values) // 2], 2) if heavy_values else None,

@@ -4075,6 +4075,10 @@ def _breadth_panel(data: Dict[str, Any]) -> Dict[str, Any]:
     heavy = list(data.get("heavyweights") or [])
 
     live = str(data.get("basis") or "") == "盤中即時"
+    # 只有「收盤資料」會帶 data_date：不是今天的收盤（假日、週末、開盤前）就標出日期，不能寫「今日收盤」
+    old_day = str(data.get("data_date") or "")
+    if old_day == tools.taipei_now().strftime("%Y-%m-%d"):
+        old_day = ""
     intraday = {"is_live": True, "time": str(data.get("time") or "")} if live else {}
 
     def stock_rows(items, start=1):
@@ -4107,10 +4111,10 @@ def _breadth_panel(data: Dict[str, Any]) -> Dict[str, Any]:
         rows, others = group_rows(data.get("strongest") or [])[:3], group_rows(data.get("weakest") or [], start=4)[:3]
         title = "盤面結構｜類股"
     return {"sector": {"name": title, "mode": "market_momentum",
-                       "comparison_date": "", "rows": rows, "others": others,
+                       "comparison_date": old_day, "rows": rows, "others": others,
                        "coverage_note": "", "liquidity_note": note,
                        # 11-02（測試版，正式版先給 /ace 管理員）：收盤後不能寫「盤中 13:33｜收盤前會變動」
-                       **({"stamp_text": "今日收盤"} if tools.market_preview() and not live
+                       **({} if old_day else {"stamp_text": "今日收盤"} if tools.market_preview() and not live
                           else {"live_time": str(data.get("time") or "")})}}
 
 
@@ -5603,7 +5607,8 @@ def quota_exempt_ids() -> Set[str]:
 REQUIRED_MODULE_API = {
     "local_market_cache": ("accumulate_state", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
                            "save_market_sessions", "market_sessions_between", "market_close_status", "liquidity_before"),
-    "request_runtime": ("state", "new_state", "check_budget", "reserve_call", "scope", "CLOCK", "_LOCK"),
+    "request_runtime": ("state", "new_state", "check_budget", "reserve_call", "scope", "CLOCK", "_LOCK",
+                        "paused", "on_delivered", "delivered", "run_until_deadline"),
     "price_adjustment": ("adjust_shares", "event_from_row"),
     "corporate_action_sources": ("twse_events",),
     "discord_access": ("_CHIP_WORD_RE", "require_sector"),
@@ -6792,7 +6797,8 @@ class AceQueryEngine:
                 if on_queue:
                     on_queue(1)                 # 「前面還有 1 個問題」：自己的上一題
                 try:
-                    time.sleep(wait)
+                    with __import__("request_runtime").paused(wait):   # 等兩題間隔的時間不算進這題的期限
+                        time.sleep(wait)
                 finally:
                     policy.done_waiting(quota_user)
             ok, message, ai_ok = policy.check_entry(quota_user, roles)
@@ -6831,8 +6837,10 @@ class AceQueryEngine:
             except Exception:
                 pass
             # 答完才計次：用了 AI 扣 AI 次數、沒用 AI 扣一般題；AI 因額度被跳過時，另外私訊提醒一次
+            # 圖真的送到才扣（on_delivered）：會員看到「處理逾時」的題目不扣次數
             if quota_user and policy is not None and _counts_toward_quota(result):
-                policy.record(quota_user, roles, used_ai=bool(getattr(_AI_GATE, "used", False)))
+                used_ai = bool(getattr(_AI_GATE, "used", False))
+                __import__("request_runtime").on_delivered(lambda: policy.record(quota_user, roles, used_ai=used_ai))
                 if getattr(_AI_GATE, "blocked", False) and policy.first_ai_notice(quota_user):
                     result = replace(result, private_notice=AI_EXHAUSTED_NOTICE)
             print(f"📊 usage｜id={request_id}｜route={result.route}｜cache={'hit' if result.cache_hit else 'miss'}｜"
@@ -10569,12 +10577,18 @@ def run_discord_bot(config: BotConfig) -> None:
         deadline = (WEEKLY_PICK_DEADLINE_SECONDS if admin_mode and is_weekly_pick_question(question)
                     else QUESTION_DEADLINE_SECONDS)
         state = request_runtime.new_state(deadline)
+        state["on_delivered"] = []       # 扣次數等圖送到才做，見 _handle_question_impl
         try:
             with request_runtime.scope(state):
-                await asyncio.wait_for(_handle_question_impl(interaction, question, admin_mode, attachment),
-                                       timeout=deadline)
+                # 期限中途會變（等自己的上一題、第一次補一年分點時暫停；圖送到後另外給收尾時間），由 run_until_deadline 重看；
+                # 外層 wait_for 是絕對上限：Discord 的回覆 15 分鐘後就不能再編輯
+                await asyncio.wait_for(request_runtime.run_until_deadline(
+                    _handle_question_impl(interaction, question, admin_mode, attachment), state), timeout=SPOT_REFRESH_SECONDS)
         except asyncio.TimeoutError:
             state["cancelled"] = True
+            if state.get("delivered"):      # 答案已經送到：後面的步驟沒做完就算了，不可以刪掉答案換成逾時訊息
+                print(f"⏱️ 答案已送出，後續步驟逾時略過｜{question[:20]}", flush=True)
+                return
             try:
                 if interaction.response.is_done():
                     await interaction.delete_original_response()
@@ -10585,6 +10599,7 @@ def run_discord_bot(config: BotConfig) -> None:
 
     async def _handle_question_impl(interaction: "discord.Interaction", question: str, admin_mode: bool,
                                                attachment=None) -> None:
+        import request_runtime
         request_started = asyncio.get_running_loop().time()
         user_id, channel_id = interaction.user.id, interaction.channel_id or 0
         who = f"{getattr(interaction.user, 'display_name', '') or getattr(interaction.user, 'name', '')}（{user_id}）"
@@ -10712,13 +10727,14 @@ def run_discord_bot(config: BotConfig) -> None:
                 # 同一人連問：這題候位，等上一題答完（且間隔滿 8 秒）自動接著答，不用重打
                 await interaction_image(interaction, question, "你的上一題還在處理，這題會接著回答，請稍候。", ephemeral=ephemeral)
                 waited = 0.0
-                while not guard.try_start_waiting(user_id):
-                    if waited >= WAIT_TURN_MAX_SECONDS:
-                        guard.cancel_wait(user_id)
-                        await send_private("等候逾時", "上一題處理太久，這題沒有開始，請再問一次。")
-                        return
-                    await asyncio.sleep(0.5)
-                    waited += 0.5
+                with request_runtime.paused(WAIT_TURN_MAX_SECONDS):      # 等上一題的時間不算進這題的期限
+                    while not guard.try_start_waiting(user_id):
+                        if waited >= WAIT_TURN_MAX_SECONDS:
+                            guard.cancel_wait(user_id)
+                            await send_private("等候逾時", "上一題處理太久，這題沒有開始，請再問一次。")
+                            return
+                        await asyncio.sleep(0.5)
+                        waited += 0.5
                 started_turn = True
             if admin_mode and is_weekly_pick_question(question) and not weekly_pick.is_weekly_draft_question(question):
                 await interaction_image(interaction, question, WEEKLY_PICK_ACK, ephemeral=ephemeral)
@@ -10763,6 +10779,8 @@ def run_discord_bot(config: BotConfig) -> None:
             else:
                 sent = await interaction_image(interaction, image_question, with_context_note(result), panels_with_context(result), ephemeral=ephemeral,
                                         weekly=result.weekly if result.layout == "weekly_pick" else None)
+            for charge in request_runtime.delivered():   # 答案已送到：之後就算逾時也不刪；次數這時才扣
+                await asyncio.to_thread(charge)
             schedule_refresh(result,sent,image_question,interaction.guild)
             for extra in result.followups:
                 # 「兩種一起看」：第 1 張現股分點籌碼、第 2 張權證分點籌碼，不硬塞成一張超長圖。

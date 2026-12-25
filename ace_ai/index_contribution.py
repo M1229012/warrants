@@ -65,6 +65,12 @@ PENDING_CLOSE_ESTIMATE = bool(tools._env_int("DISCORD_AI_CONTRIB_PENDING_ESTIMAT
 
 class OfficialClosePending(tools.ToolDataError):
     """指數已到今天，但全市場官方收盤檔還停在前一個交易日。"""
+
+
+class MarketClosedToday(tools.ToolDataError):
+    """開盤時間到了，指數的日期卻還停在前一個交易日：今天沒有盤中報價（國定假日、颱風假休市）。"""
+
+
 # 11-02 使用者：再小的成分股都要算，大盤差的日子相對強的小股票才看得到。整個市場奇摩約 20 秒，一題只算問到的市場。
 LIVE_BUDGET_SECONDS = max(3.0, tools._env_float("DISCORD_AI_CONTRIB_BUDGET", 25.0))
 SUMMARY_TOP = 5          # 圖卡摘要與集中度固定看前五大；榜單可以列更多
@@ -568,7 +574,12 @@ def _fetch_mis_batch(market: str, codes: List[str], deadline: float) -> Tuple[Di
             except Exception:
                 pass
 
-        for item in payload.get("msgArray") or []:
+        items = payload.get("msgArray") or []
+        if len(items) > 1 and all(item.get("d") and not tools.mis_item_is_today(item) for item in items):
+            bucket["benchmark"] = {"closed": True}      # 個股和指數都有回、日期卻全都不是今天＝今天沒開盤
+        elif bucket["benchmark"].get("closed"):
+            bucket["benchmark"] = {}                    # 剛開盤那幾秒的舊日期：已經有今天的報價，不可留著休市記號
+        for item in items:
             channel = str(item.get("ch") or "")
             if not tools.mis_item_is_today(item):
                 continue   # 前一交易日的報價不可當今天盤中
@@ -637,6 +648,7 @@ def _fugle_fallback(rows: List[Dict[str, Any]], market: str, deadline: float) ->
     """MIS 完全失敗才用舊的少量 Fugle 單股報價；硬時間上限，不逐檔掃市場。"""
     limit = LIVE_TOP_TWSE if market == "twse" else LIVE_TOP_TPEX
     ranked = sorted(rows, key=lambda r: -r["prev_value"])[:limit]
+    today = tools.taipei_now().strftime("%Y/%m/%d")
     used = 0
     for row in ranked:
         if time.monotonic() >= deadline:
@@ -645,6 +657,8 @@ def _fugle_fallback(rows: List[Dict[str, Any]], market: str, deadline: float) ->
             overview = tools.get_stock_overview(row["stock_code"])
         except Exception:
             continue
+        if overview.get("data_date", today) != today:
+            continue      # 前一個交易日的收盤，不是今天的報價
         close = tools._num(overview.get("close"))
         if close and close > 0:
             row["close"] = float(close)
@@ -869,6 +883,8 @@ def contribution(market: str, live: bool, top: int = 5, *, deadline: Optional[fl
             _, benchmark = _fetch_mis_batch(market, eligible[:1], deadline)      # 指數昨收與現值先拿，整批抓完可能到時限
         except Exception as exc:
             print(f"⚠️ {index_name} MIS 指數基準略過｜{tools.err_text(exc)}", flush=True)
+        if benchmark.get("closed"):
+            raise MarketClosedToday(f"{index_name} 今天沒有盤中報價")
         yahoo: Dict[str, Dict[str, Any]] = {}
         yahoo_prev: Dict[str, float] = {}
         try:
@@ -969,6 +985,8 @@ def contribution(market: str, live: bool, top: int = 5, *, deadline: Optional[fl
             for row in rows:
                 if row.get("live_quote"):
                     row["price_change"] = float(row["close"]) - float(row["prev_close"])
+        if live_used == 0 and data_date != tools.taipei_now().strftime("%Y-%m-%d"):
+            raise MarketClosedToday(f"{index_name} 今天沒有盤中報價")      # 證交所連不上時的備援判斷：個股和指數都沒有今天的
         if prev_index is None:
             prev_index, now_index, data_date = _index_prev_close(index_code)
         if not prev_index:
@@ -1045,6 +1063,8 @@ def contribution(market: str, live: bool, top: int = 5, *, deadline: Optional[fl
     else:
         universe_source = "TPEx官方公司基本資料備援"
     basis = "盤中估算" if live else "收盤"
+    if not live and data_date and data_date != tools.taipei_now().strftime("%Y-%m-%d"):
+        basis = f"{data_date[5:].replace('-', '/')} 收盤"      # 假日、週末、開盤前：標出是哪一天的收盤
 
     if not live:
         official_count = sum(1 for r in rows if r.get("price_source") == "official_close_snapshot")
@@ -1142,6 +1162,11 @@ def report(live: Optional[bool] = None, top: int = 5, market: str = "") -> Dict[
             out["markets"].append(pending_estimate(name) if official_pending
                                   else contribution(name, live=bool(live), top=top, deadline=market_deadline))
         except Exception as exc:
+            if live and isinstance(exc, MarketClosedToday) and not out["markets"]:
+                # 平日休市和週末一樣，改用最近一個交易日的收盤資料，不能標成「盤中估算」。
+                # 已經有市場算出今天的即時榜＝今天有開盤，只是這個市場的報價沒抓到：只略過它，不可整張換成前一天
+                return dict(report(live=False, top=top, market=market),
+                            session_note="今天沒有盤中報價，以下是最近一個交易日的收盤資料，回答時要說明是哪一天")
             # 已收盤、但交易所當天的全市場收盤檔還沒發布時，改用即時報價估算今天的貢獻，
             # 而不是回頭拿前一個交易日的榜（那會變成昨天的答案）。
             if can_estimate and not official_pending:

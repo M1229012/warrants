@@ -1,6 +1,7 @@
 """Request-scoped deadline and provider budget; safe to share across worker threads."""
 from contextvars import ContextVar
 from contextlib import contextmanager
+import asyncio
 import threading
 import time
 import pandas as pd
@@ -36,6 +37,59 @@ def scope(s):
         yield
     finally:
         STATE.reset(token)
+
+FINISH_SECONDS = 60.0   # 第一張圖送到之後，第二張圖、統計等收尾最多再給這麼多秒
+
+@contextmanager
+def paused(max_seconds):
+    """這段時間不算進整題期限（最多 max_seconds 秒）：先把期限往後推，做完把沒用到的還回去。
+    給「不是這題在拖」的等待用：等自己的上一題、第一次補一年分點。"""
+    s = state()
+    with _LOCK:
+        active = bool(s) and not s.get('cancelled') and time.monotonic() < s['deadline']
+        if active:
+            s['deadline'] += max_seconds
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        if active:
+            with _LOCK:
+                s['deadline'] -= max(0.0, max_seconds - (time.monotonic() - began))
+
+def on_delivered(fn):
+    """等圖真的送到會員手上才做（扣次數用）；逾時就不會做。
+    state 沒有 on_delivered＝不是 Discord 問答（指令列、測試），馬上做。"""
+    waiting = (state() or {}).get('on_delivered')
+    if waiting is None:
+        fn()
+    else:
+        waiting.append(fn)
+
+def delivered():
+    """第一張圖已送到：之後逾時也不可以刪掉它，收尾另外給 FINISH_SECONDS 秒。回傳等到現在才要做的事。"""
+    s = state() or {}
+    s['delivered'] = True
+    s['finish_by'] = time.monotonic() + FINISH_SECONDS
+    return s.pop('on_delivered', None) or []
+
+async def run_until_deadline(coro, s):
+    """跑到這題的期限為止，到期就取消並丟 TimeoutError。期限中途會變（paused、delivered），所以最多每秒重看一次。"""
+    task = asyncio.ensure_future(coro)
+    try:
+        while not task.done():
+            left = max(s['deadline'], s.get('finish_by', 0.0)) - time.monotonic()
+            if left <= 0:
+                s['cancelled'] = True
+                break
+            await asyncio.wait({task}, timeout=min(1.0, left))
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+    if s.get('cancelled') and task.cancelled():
+        raise asyncio.TimeoutError()
+    return task.result()
 
 def consecutive_sessions(a, b, sessions=None):
     a, b = pd.Timestamp(a).normalize(), pd.Timestamp(b).normalize()
