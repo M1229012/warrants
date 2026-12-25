@@ -5,6 +5,11 @@ name: All-broker warrant win rate
 on:
   workflow_dispatch:
     inputs:
+      max_branches:
+        description: "完整統計幾家分點（依抽查的大額買進次數，由多到少）"
+        required: false
+        default: "200"
+        type: string
       force_redownload_dates:
         description: "強制重抓日期，逗號分隔，例如 2023-06-21,2023-06-26"
         required: false
@@ -33,7 +38,9 @@ jobs:
     env:
       PYTHONUNBUFFERED: "1"
       TZ: Asia/Taipei
-      FINMIND_API_0714: ${{ secrets.FINMIND_API_0714 }}
+      # 和每天發圖的主程式用同一組金鑰（Sponsor）。
+      FINMIND_TOKEN: ${{ secrets.FINMIND_TOKEN || secrets.FINMIND_API_TOKEN }}
+      MAX_BRANCHES: ${{ inputs.max_branches }}
       # repo 是公開的，Excel 一律加密；沒有設定密碼時程式會直接停止。
       WINRATE_EXCEL_PASSWORD: ${{ secrets.WINRATE_EXCEL_PASSWORD }}
       REQUIRE_EXCEL_PASSWORD: "1"
@@ -41,10 +48,10 @@ jobs:
       OUTPUT_DIR: ${{ github.workspace }}/output
       FORCE_REDOWNLOAD_DATES: ${{ inputs.force_redownload_dates }}
       CONTINUATION_DEPTH: ${{ inputs.continuation_depth }}
-      MAX_AUTO_CONTINUATIONS: "6"
+      MAX_AUTO_CONTINUATIONS: "24"
       # 下載最多跑 4.5 小時就先存檔，由下一輪接著下載；留時間給統計。
       DOWNLOAD_CUTOFF_MINUTES: "270"
-      DOWNLOAD_WORKERS: "3"
+      DOWNLOAD_WORKERS: "4"
 
     steps:
       - name: Checkout repository
@@ -136,7 +143,7 @@ jobs:
             exit 1
           fi
           gh workflow run warrant_all_broker_winrate.yml --repo "$GITHUB_REPOSITORY" \
-            --ref "$GITHUB_REF_NAME" -f continuation_depth="$((depth + 1))"
+            --ref "$GITHUB_REF_NAME" -f max_branches="$MAX_BRANCHES" -f continuation_depth="$((depth + 1))"
 
       - name: Report failure
         if: always()
