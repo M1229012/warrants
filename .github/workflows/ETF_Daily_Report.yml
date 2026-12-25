@@ -2,9 +2,11 @@ name: Active ETF Daily Report
 
 on:
   workflow_dispatch:
-  schedule:
-    # 台北時間 20:10 = UTC 12:10，週一至週五
-    - cron: "10 12 * * 1-5"
+  # 2026-12-25 停用排程（8/24 上線後每次都失敗、沒有使用），只保留手動執行。
+  # 要恢復：先把 ETF_report_genrtator.py 改名為 report_generator.py，再取消下面的註解。
+  # schedule:
+  #   # 台北時間 20:10 = UTC 12:10，週一至週五
+  #   - cron: "10 12 * * 1-5"
 
 permissions:
   contents: write

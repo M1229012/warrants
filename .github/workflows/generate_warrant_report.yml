@@ -84,10 +84,12 @@ on:
           - "1"
         default: "1"
 
+  # 2026-12-25 停用每晚預熱排程，只保留手動執行（週報 /w 不受影響）。
+  # 原因：週報主程式已固定走 MoneyDJ（WARRANT_MONEYDJ_PRIMARY_ENABLE = True），
+  # FinMind 預熱一開始就會被擋下，每次都失敗。
   # Asia/Taipei 21:20 = UTC 13:20。
-  # 每個交易日晚間先建立全市場精簡權證事件快取，之後手動查任何新股票都直接走快速路徑。
-  schedule:
-    - cron: "20 13 * * 1-5"
+  # schedule:
+  #   - cron: "20 13 * * 1-5"
 
 jobs:
   prewarm-finmind-market-cache:
