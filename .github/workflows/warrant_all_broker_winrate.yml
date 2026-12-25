@@ -1,0 +1,150 @@
+name: All-broker warrant win rate
+
+# 全分點權證勝率統計：只能手動執行，只產出一份有密碼的 Excel。
+# 不寫 Google Sheet、不發送 Discord。
+on:
+  workflow_dispatch:
+    inputs:
+      force_redownload_dates:
+        description: "強制重抓日期，逗號分隔，例如 2023-06-21,2023-06-26"
+        required: false
+        default: ""
+        type: string
+      continuation_depth:
+        description: "自動續跑代數；由 workflow 維護，手動執行請保持 0"
+        required: false
+        default: "0"
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: warrant-all-broker-winrate
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Download, resume, and calculate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+
+    env:
+      PYTHONUNBUFFERED: "1"
+      TZ: Asia/Taipei
+      FINMIND_API_0714: ${{ secrets.FINMIND_API_0714 }}
+      # repo 是公開的，Excel 一律加密；沒有設定密碼時程式會直接停止。
+      WINRATE_EXCEL_PASSWORD: ${{ secrets.WINRATE_EXCEL_PASSWORD }}
+      REQUIRE_EXCEL_PASSWORD: "1"
+      ALL_BROKER_CACHE_DIR: ${{ github.workspace }}/warrant_cache/all_broker_winrate
+      OUTPUT_DIR: ${{ github.workspace }}/output
+      FORCE_REDOWNLOAD_DATES: ${{ inputs.force_redownload_dates }}
+      CONTINUATION_DEPTH: ${{ inputs.continuation_depth }}
+      MAX_AUTO_CONTINUATIONS: "6"
+      # 下載最多跑 4.5 小時就先存檔，由下一輪接著下載；留時間給統計。
+      DOWNLOAD_CUTOFF_MINUTES: "270"
+      DOWNLOAD_WORKERS: "3"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install requests pandas openpyxl pyarrow msoffcrypto-tool
+
+      - name: Verify program
+        run: python warrant_all_broker_winrate.py --self-test
+
+      - name: Restore cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.ALL_BROKER_CACHE_DIR }}
+          key: all-broker-winrate-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            all-broker-winrate-${{ runner.os }}-
+
+      - name: Run statistics
+        id: run
+        shell: bash
+        run: |
+          set +e
+          python warrant_all_broker_winrate.py
+          status=$?
+          needs_continue=false
+          if [[ "$status" -eq 75 ]]; then
+            needs_continue=true
+            status=0
+          fi
+          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
+          echo "needs_continue=$needs_continue" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Save cache
+        id: save
+        if: always() && steps.run.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.ALL_BROKER_CACHE_DIR }}
+          key: all-broker-winrate-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # GitHub 快取總量有上限；只留自己最新的兩份，避免擠掉其他排程的快取。
+      - name: Remove own older caches
+        if: always() && steps.save.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --key "all-broker-winrate-" \
+            --sort created_at --order desc --limit 50 --json id --jq '.[2:][].id' |
+          while read -r id; do
+            gh cache delete "$id" --repo "$GITHUB_REPOSITORY"
+          done
+
+      - name: Upload password-protected Excel
+        if: steps.run.outputs.exit_code == '0' && steps.run.outputs.needs_continue == 'false'
+        uses: actions/upload-artifact@v6
+        with:
+          name: all-broker-winrate-${{ github.run_number }}
+          path: ${{ env.OUTPUT_DIR }}/all_broker_winrate_*.xlsx
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Start next round
+        if: steps.run.outputs.needs_continue == 'true' && steps.save.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          depth="${CONTINUATION_DEPTH:-0}"
+          if ! [[ "$depth" =~ ^[0-9]+$ ]]; then
+            echo "continuation_depth 不是非負整數：$depth"
+            exit 1
+          fi
+          if (( depth >= MAX_AUTO_CONTINUATIONS )); then
+            echo "已達自動續跑上限 ${MAX_AUTO_CONTINUATIONS} 輪，停止。"
+            exit 1
+          fi
+          gh workflow run warrant_all_broker_winrate.yml --repo "$GITHUB_REPOSITORY" \
+            --ref "$GITHUB_REF_NAME" -f continuation_depth="$((depth + 1))"
+
+      - name: Report failure
+        if: always()
+        shell: bash
+        run: |
+          if [[ "${{ steps.run.outputs.needs_continue }}" == "true" && "${{ steps.save.outcome }}" != "success" ]]; then
+            echo "快取保存失敗，沒有啟動下一輪。"
+            exit 1
+          fi
+          code="${{ steps.run.outputs.exit_code }}"
+          exit "${code:-1}"
