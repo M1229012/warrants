@@ -53,7 +53,7 @@ os.environ.setdefault("MOPS_IDENTITY_SEED_PATH", str(SCRIPT_DIR / "mops_warrant_
 os.environ.setdefault("IDENTITY_INDEX_CACHE_HOURS", "12")
 import warrant_broker_ma_history as base  # noqa: E402
 
-PROGRAM_VERSION = "2.0.0"
+PROGRAM_VERSION = "2.0.1"
 START_DAY = base.FINMIND_DOCUMENTED_START
 
 EVENT_MIN_AMOUNT = 1_000_000      # 單日淨買 ≥ 100 萬才算事件
@@ -353,10 +353,9 @@ class BranchStore:
                      if latest[(d, b)] != number and not b.startswith(SINGLE)}
             if stale:
                 part = part[np.array([pair not in stale for pair in zip(part["day"], part["broker"])], dtype=bool)]
-            part["day"], part["broker"] = part["day"].astype(day_type), part["broker"].astype(broker_type)
-            part = part[part["day"].notna() & part["broker"].notna()]
+            part = part[part["day"].isin(day_type.categories) & part["broker"].isin(broker_type.categories)]
             if len(part):
-                frames.append(part)
+                frames.append(part.astype({"day": day_type, "broker": broker_type}))
         if not frames:
             return pd.DataFrame(columns=ROW_COLUMNS).astype({"day": day_type, "broker": broker_type})
         return pd.concat(frames, ignore_index=True)
