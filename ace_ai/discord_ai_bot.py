@@ -5622,7 +5622,7 @@ def quota_exempt_ids() -> Set[str]:
 
 # 各檔案「這一批」才有的函式：少了代表那個檔案沒有一起上傳（還是舊版）
 REQUIRED_MODULE_API = {
-    "local_market_cache": ("accumulate_state", "update_state", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
+    "local_market_cache": ("accumulate_state", "update_state", "shared_reads", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
                            "save_market_sessions", "market_sessions_between", "market_close_status", "liquidity_before"),
     "request_runtime": ("state", "new_state", "check_budget", "reserve_call", "scope", "CLOCK", "_LOCK",
                         "paused", "on_delivered", "delivered", "run_until_deadline"),

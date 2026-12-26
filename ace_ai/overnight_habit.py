@@ -26,21 +26,33 @@ _LOCK = threading.Lock()
 _CACHE = {"at": 0.0, "table": None, "stocks": 0}
 
 
-def _volumes(conn, code=None):
+def _volumes(conn, code):
     """{(股票, 日期): 成交張數}；spot_history_bars 的 volume 是股數。"""
-    sql = "SELECT stock_code, date, volume FROM spot_history_bars WHERE confirmed=1 AND volume>0"
     try:
-        rows = conn.execute(sql + (" AND stock_code=?" if code else ""), (code,) if code else ()).fetchall()
+        rows = conn.execute("SELECT stock_code, date, volume FROM spot_history_bars WHERE confirmed=1 AND volume>0 "
+                            "AND stock_code=?", (code,)).fetchall()
     except Exception:          # 舊資料庫還沒有價格表
         return {}
     return {(c, d): float(v) / 1000 for c, d, v in rows}
 
 
-def _load():
-    with store._connect() as conn:
-        days = conn.execute("SELECT stock_code, date FROM spot_branch_days WHERE status='complete' ORDER BY stock_code, date").fetchall()
-        rows = conn.execute("SELECT stock_code, date, branch_name, net FROM spot_branch_daily").fetchall()
-        return days, rows, _volumes(conn)
+def _stocks():
+    """一檔一檔給 (股票, 完整交易日, 分點列, 成交量)：上百萬列一次全讀進來，記憶體會多用好幾百 MB。"""
+    with store._db() as conn:
+        codes = conn.execute("SELECT DISTINCT stock_code FROM spot_branch_days WHERE status='complete' ORDER BY stock_code").fetchall()
+        for (code,) in codes:
+            days = conn.execute("SELECT date FROM spot_branch_days WHERE stock_code=? AND status='complete' ORDER BY date", (code,)).fetchall()
+            rows = conn.execute("SELECT date, branch_name, net FROM spot_branch_daily WHERE stock_code=?", (code,)).fetchall()
+            yield code, [d for (d,) in days], rows, _volumes(conn, code)
+
+
+def _priced_stocks():
+    """有成交量資料的股票檔數。"""
+    try:
+        with store._db() as conn:
+            return conn.execute("SELECT COUNT(DISTINCT stock_code) FROM spot_history_bars WHERE confirmed=1 AND volume>0").fetchone()[0]
+    except Exception:          # 舊資料庫還沒有價格表
+        return 0
 
 
 def habits(force=False):
@@ -48,33 +60,29 @@ def habits(force=False):
     with _LOCK:
         if not force and _CACHE["table"] is not None and time.time() - _CACHE["at"] < TTL:
             return _CACHE["table"], _CACHE["stocks"]
-        days, rows, volume = _load()
-        next_day, by_day, prev = {}, {}, {}
-        for code, date in days:
-            if code in prev:
-                next_day[(code, prev[code])] = date
-            prev[code] = date
-        for code, date, branch, net in rows:
-            by_day.setdefault((code, date), {})[branch] = float(net or 0)
         stats = {}
-        for (code, date), branches in by_day.items():
-            nxt, vol = next_day.get((code, date)), volume.get((code, date))
-            if nxt is None or (code, nxt) not in by_day or not vol:
-                continue
-            for branch, net in branches.items():
-                if net < MIN_LOTS or net / vol < BIG_SHARE:
+        for code, days, rows, volume in _stocks():
+            next_day, by_day = dict(zip(days, days[1:])), {}
+            for date, branch, net in rows:
+                by_day.setdefault(date, {})[branch] = float(net or 0)
+            for date, branches in by_day.items():
+                nxt, vol = next_day.get(date), volume.get((code, date))
+                if nxt is None or nxt not in by_day or not vol:
                     continue
-                s = stats.setdefault(branch, {"checked": 0, "reverse": 0, "heavy_checked": 0, "heavy_reverse": 0,
-                                              "stocks": set(), "pcts": []})
-                heavy = net / vol >= HEAVY_SHARE
-                reversed_ = -by_day[(code, nxt)].get(branch, 0.0) >= net * REVERSE
-                s["checked"] += 1
-                s["heavy_checked"] += heavy
-                s["stocks"].add(code)
-                if reversed_:
-                    s["reverse"] += 1
-                    s["heavy_reverse"] += heavy
-                    s["pcts"].append(round(-by_day[(code, nxt)][branch] / net * 100))
+                for branch, net in branches.items():
+                    if net < MIN_LOTS or net / vol < BIG_SHARE:
+                        continue
+                    s = stats.setdefault(branch, {"checked": 0, "reverse": 0, "heavy_checked": 0, "heavy_reverse": 0,
+                                                  "stocks": set(), "pcts": []})
+                    heavy = net / vol >= HEAVY_SHARE
+                    reversed_ = -by_day[nxt].get(branch, 0.0) >= net * REVERSE
+                    s["checked"] += 1
+                    s["heavy_checked"] += heavy
+                    s["stocks"].add(code)
+                    if reversed_:
+                        s["reverse"] += 1
+                        s["heavy_reverse"] += heavy
+                        s["pcts"].append(round(-by_day[nxt][branch] / net * 100))
         table = {}
         for branch, s in stats.items():
             rate = s["reverse"] / s["checked"] * 100
@@ -82,7 +90,7 @@ def habits(force=False):
                 table[branch] = {"checked": s["checked"], "reverse": s["reverse"], "rate": round(rate, 1),
                                  "heavy_checked": s["heavy_checked"], "heavy_reverse": s["heavy_reverse"],
                                  "stocks": len(s["stocks"]), "median_reverse_pct": median(s["pcts"]) if s["pcts"] else None}
-        _CACHE.update(at=time.time(), table=table, stocks=len({c for c, _ in volume}))
+        _CACHE.update(at=time.time(), table=table, stocks=_priced_stocks())
         return table, _CACHE["stocks"]
 
 

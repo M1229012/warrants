@@ -3173,22 +3173,30 @@ def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 
 
 _CORP_CACHE: Dict[str, Tuple[str, Dict[str, Any]]] = {}
 _CORP_MARKET: Dict[str, Tuple[str, List[Dict[str, Any]]]] = {}
-_CORP_LOCK = threading.RLock()
+_CORP_LOCK = threading.Lock()                # 只用來取得下面的鎖，不在裡面查資料
+_CORP_KEY_LOCKS: Dict[str, Any] = {}
+
+
+def _corp_lock(key: str):
+    """每檔股票（或每份全市場資料）各一把鎖：同一份同時只查一次；一檔查得慢，不會讓其他檔一起等。"""
+    with _CORP_LOCK:
+        return _CORP_KEY_LOCKS.setdefault(str(key), threading.RLock())
 
 
 def _market_corp_rows(kf, dataset: str, start: str, today: str) -> List[Dict[str, Any]]:
     """全市場公司行動資料（一天一次，所有股票共用）。"""
-    cached = _CORP_MARKET.get(dataset)
-    if cached and cached[0] == today:
-        return cached[1]
-    raw = kf._finmind_get_data(dataset, start_date=start, end_date=today, allow_empty=True)
-    rows = raw.to_dict("records") if raw is not None else []
-    _CORP_MARKET[dataset] = (today, rows)
-    return rows
+    with _corp_lock(dataset):
+        cached = _CORP_MARKET.get(dataset)
+        if cached and cached[0] == today:
+            return cached[1]
+        raw = kf._finmind_get_data(dataset, start_date=start, end_date=today, allow_empty=True)
+        rows = raw.to_dict("records") if raw is not None else []
+        _CORP_MARKET[dataset] = (today, rows)
+        return rows
 
 
 def get_corporate_actions(code: str) -> Dict[str, Any]:
-    with _CORP_LOCK:
+    with _corp_lock(code):
         return _get_corporate_actions_locked(str(code))
 
 
@@ -3280,7 +3288,7 @@ def _recover_corporate_reference(code, actions):
     official = corporate_action_sources.twse_events(code, start, today)
     if not official:
         return actions
-    with _CORP_LOCK:
+    with _corp_lock(code):
         result = dict(actions or {})
         items = {(e['date'], e['kind']): e for e in result.get('items') or []}
         for event in official:

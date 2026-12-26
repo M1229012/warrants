@@ -181,13 +181,38 @@ def _connect() -> sqlite3.Connection:
     return conn
 
 
+_SHARED = threading.local()
+
+
 @contextmanager
 def _db():
+    shared = getattr(_SHARED, "conn", None)
+    if shared is not None:            # 在 shared_reads() 裡：沿用同一個連線
+        yield shared
+        return
     conn = _connect()
     try:
         yield conn
     finally:
         conn.close()
+
+
+@contextmanager
+def shared_reads():
+    """這個區塊內（同一執行緒）的讀取共用一個連線：逐檔查上千檔時，時間幾乎都花在開關連線。
+    只用來包讀取；每次查詢照樣看到當下最新的內容，結果和各自開連線相同。"""
+    conn = None
+    if getattr(_SHARED, "conn", None) is None:
+        try:
+            conn = _SHARED.conn = _connect()
+        except Exception:             # 開不了共用連線：照舊各自開、各自處理錯誤
+            conn = None
+    try:
+        yield
+    finally:
+        if conn is not None:
+            _SHARED.conn = None
+            conn.close()
 
 
 def save_bars(stock_code: str, df: pd.DataFrame, market: str = "", source: str = "", confirmed: bool = True) -> None:

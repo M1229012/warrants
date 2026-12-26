@@ -234,16 +234,18 @@ def score_pending(budget_seconds: float = SCORE_BUDGET, log: Callable[[str], Non
         # 10-20：本地完全沒有日K的股票（族群名冊約 350 檔：ETF、興櫃、官方日行情沒有的）不列入待算——
         # 分數只用本地底庫算，這些永遠算不出來，舊寫法每輪都重試、「尚待」永遠降不到 0。
         universe = [c for c in universe if last_bars.get(c)]
-        stamps = {c: tools.source_stamp(c) for c in universe}
-        todo = [c for c in universe
-                if scored.get(c) != last_bars[c] and _FAILED_AT.get(c) != stamps[c]]
-        # 10-08：日期相同但底庫 OHLCV 被更正（指紋不同）也要重算
-        same_day = [c for c in universe if last_bars.get(c) and scored.get(c) == last_bars[c] and c not in set(todo)]
-        for code, (_, basis) in local_market_cache.latest_pattern_score_basis(same_day).items():
-            fp_old = next((part[3:] for part in basis.split("｜") if part.startswith("fp=")), "")
-            src_old = next((part[4:] for part in basis.split("｜") if part.startswith("src=")), "")
-            if not fp_old or fp_old != local_market_cache.bars_fingerprint(code) or src_old != stamps[code]:
-                todo.append(code)
+        with local_market_cache.shared_reads():      # 每輪逐檔比對上千檔：共用一個連線
+            stamps = {c: tools.source_stamp(c) for c in universe}
+            todo = [c for c in universe
+                    if scored.get(c) != last_bars[c] and _FAILED_AT.get(c) != stamps[c]]
+            # 10-08：日期相同但底庫 OHLCV 被更正（指紋不同）也要重算
+            waiting = set(todo)
+            same_day = [c for c in universe if last_bars.get(c) and scored.get(c) == last_bars[c] and c not in waiting]
+            for code, (_, basis) in local_market_cache.latest_pattern_score_basis(same_day).items():
+                fp_old = next((part[3:] for part in basis.split("｜") if part.startswith("fp=")), "")
+                src_old = next((part[4:] for part in basis.split("｜") if part.startswith("src=")), "")
+                if not fp_old or fp_old != local_market_cache.bars_fingerprint(code) or src_old != stamps[code]:
+                    todo.append(code)
         before_keys, batch = tools.CACHE.snapshot_keys(), 0
         for code in todo:
             if time.monotonic() - started > budget_seconds:

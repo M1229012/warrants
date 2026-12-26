@@ -66,17 +66,24 @@ def outcome(prices, signal, horizon):
             'signal_date':signal,'entry_date':dates[i+1],'exit_date':dates[i+horizon]}
 
 
-def summarize(prices,signals,background_dates):
+def summarize(prices,signals,background_dates,memo=None):
+    """memo：同一檔、同一組 background_dates 要算很多家分點時共用，同一天同一持有期只算一次（結果和逐次計算相同）。"""
+    memo={} if memo is None else memo
+    def result(day,h):
+        if (day,h) not in memo:memo[day,h]=(outcome(prices,day,h),exclusion_reason(prices,day,h))
+        return memo[day,h]
     output={}
     for h in HORIZONS:
-        mature=[v for d in signals if (v:=outcome(prices,d,h)) is not None]
-        background=[v for d in background_dates if (v:=outcome(prices,d,h)) is not None]
-        excluded=[{'date':d,'reason':exclusion_reason(prices,d,h)} for d in signals if exclusion_reason(prices,d,h) not in ('','pending')]
+        mature=[dict(v) for d in signals if (v:=result(d,h)[0]) is not None]     # 複製：各分點不共用同一個字典
+        if ('background',h) not in memo:
+            memo['background',h]=[v for d in background_dates if (v:=result(d,h)[0]) is not None]
+        background=memo['background',h]
+        excluded=[{'date':d,'reason':result(d,h)[1]} for d in signals if result(d,h)[1] not in ('','pending')]
         n=len(mature);returns=[v['return_pct'] for v in mature]
         baseline=sum(v['return_pct'] for v in background)/len(background) if background else None
         avg=sum(returns)/n if n else None
         net=[r-ROUND_TRIP_COST_PCT for r in returns]
-        output[str(h)]={'samples':n,'pending':sum(exclusion_reason(prices,d,h)=='pending' for d in signals),
+        output[str(h)]={'samples':n,'pending':sum(result(d,h)[1]=='pending' for d in signals),
             'excluded':excluded,'excluded_count':len(excluded),'small_sample':n<5,
             'avg_return_pct':round(avg,2) if avg is not None else None,
             'win_rate_pct':round(sum(r>0 for r in net)/n*100,1) if n else None,
@@ -105,13 +112,14 @@ def volume_mean(prices,dates,i):
     return sum(values)/20 if len(values)==20 and all(v is not None and v>0 for v in values) else None
 
 
-def overnight_study(branch,daily,dates,complete,prices,action_dates=()):
+def overnight_study(branch,daily,dates,complete,prices,action_dates=(),means=None):
+    means=[volume_mean(prices,dates,i) for i in range(len(dates))] if means is None else means
     ratio=max(.001,float(os.getenv('TEST_OVERNIGHT_BUY_VOLUME_RATIO','.03')))
     minimum=max(1.,float(os.getenv('TEST_OVERNIGHT_MIN_LOTS','100')))
     reverse=max(.01,float(os.getenv('TEST_OVERNIGHT_REVERSE_RATIO','.5')))
     qualifying=checked=unknown=0;pairs=[];actions=set(action_dates)
     for i,day in enumerate(dates[:-1]):
-        buy=daily[day].get(branch);mean=volume_mean(prices,dates,i)
+        buy=daily[day].get(branch);mean=means[i]
         if day not in complete or prices[day].get('verified') is False or day in actions or buy is None or mean is None or buy<max(minimum,mean*ratio):continue
         qualifying+=1;next_day=dates[i+1]
         sell=daily[next_day].get(branch)
@@ -146,6 +154,7 @@ def branch_study(dates,complete_dates,rows,prices,branch_name='',action_dates=()
     names=[branch_name] if branch_name else sorted({b for values in daily.values() for b in values})
     threshold_ratio=max(.0001,float(os.getenv('TEST_BRANCH_WAVE_VOLUME_RATIO','.01')))
     minimum=max(1.,float(os.getenv('TEST_BRANCH_WAVE_MIN_LOTS','20')))
+    means=[volume_mean(prices,dates,i) for i in range(len(dates))];memo={}     # 每家分點都一樣的部分只算一次
     studied=[]
     for b in names:
         events=[];waves=[];start=last_buy=None;cum=0.;triggered=False;first_sell=None
@@ -165,7 +174,7 @@ def branch_study(dates,complete_dates,rows,prices,branch_name='',action_dates=()
             if net<0 and first_sell is None:
                 first_sell=day
                 if triggered and waves and waves[-1]['start_date']==start:waves[-1]['first_observed_sell']=day
-            mean=volume_mean(prices,dates,i)
+            mean=means[i]
             if not triggered and mean is not None and cum>=max(minimum,mean*threshold_ratio) and prices[day].get('verified') is not False:
                 events.append(day);waves.append({'start_date':start,'signal_date':day,'observed_net_at_signal':round(cum,1),
                     'threshold_lots':round(max(minimum,mean*threshold_ratio),1),'first_observed_sell':first_sell})
@@ -178,7 +187,7 @@ def branch_study(dates,complete_dates,rows,prices,branch_name='',action_dates=()
         net5=sum(daily[d].get(b,0) for d in window);net70=sum(daily[d].get(b,0) for d in comparable)
         is_active=active(b)
         status='累積・近期調節' if is_active and latest is not None and latest<0 else '持續買進' if is_active else '近期調節' if net5<0 else '近期買超' if net5>0 else '近期未上榜'
-        overnight=overnight_study(b,daily,dates,complete,prices,actions)
+        overnight=overnight_study(b,daily,dates,complete,prices,actions,means)
         overnight['recent_match'] = overnight['label']=='疑似隔日沖' and any(q['sell_date'] in window for q in overnight['pairs'])
         # 10-15：分點動向改看份量與動作（成熟波段樣本太少，不再拿來排序或顯示）
         last20=dates[-20:];vol5=sum(finite(prices[d].get('volume_lots')) or 0. for d in window)
@@ -196,7 +205,7 @@ def branch_study(dates,complete_dates,rows,prices,branch_name='',action_dates=()
             'observed_net_5':round(net5,1),'observed_net_20':round(sum(daily[d].get(b,0) for d in dates[-20:]),1),
             'observed_net_70':round(net70,1),'estimated_buy_cost':round(cost,2) if cost else None,
             'estimated_return_pct':round((prices[max(prices)]['close']/cost-1)*100,2) if cost else None,
-            'signal_dates':events,'wave_events':waves,'metrics':summarize(prices,events,background),
+            'signal_dates':events,'wave_events':waves,'metrics':summarize(prices,events,background,memo),
             'records':records,'overnight':overnight,'selection_reasons':[]})
     if branch_name:
         selected=studied
@@ -239,7 +248,7 @@ def branch_study(dates,complete_dates,rows,prices,branch_name='',action_dates=()
         'recent_dates':list(observation),   # 10-20：均價依問題期間（近 N 個交易日）找起始日
         'requested_days':len(observation),'history_complete_days':len(complete.intersection(dates)),
         'branches':selected,'all_branches':studied,'compared_branches':len(studied),'view':'branch' if branch_name else view,
-        'background':summarize(prices,[],background)['20'],'share_adjusted_window':bool(recent_action),
+        'background':summarize(prices,[],background,memo)['20'],'share_adjusted_window':bool(recent_action),
         'definition':f'觀察到的買超波段：相隔不超過5交易日歸同一波，累積淨買超達20日均量{threshold_ratio*100:g}%且至少{minimum:g}張才成立；次日開盤起算。一波只成立一次。未上榜不是零，資料缺日中止波段；訊號觀察期仍可能重疊。門檻為測試預設，非已驗證策略。'}
 
 
@@ -296,7 +305,8 @@ def margin_study(records, prices, action_dates=()):
             qualifying.append({'date': day, 'balance_delta': r['delta'], 'balance_increase_pct': round(r['delta'] / r['base'] * 100, 2),
                                'volume_ratio_pct': round(ratio[day] * 100, 2), 'threshold_pct': round(delta_thr * 100, 2)})
     days = [e['date'] for e in qualifying]
-    metrics = {str(h): summarize(prices, _non_overlap(prices, days, h), background)[str(h)] for h in HORIZONS}
+    memo = {}
+    metrics = {str(h): summarize(prices, _non_overlap(prices, days, h), background, memo)[str(h)] for h in HORIZONS}
     waves = set(_non_overlap(prices, days, 5))           # 圖上標記：連續觸發只標第一天
     events = [e for e in qualifying if e['date'] in waves]
     return {'events': events, 'reductions': reductions, 'signal_dates': [e['date'] for e in events],

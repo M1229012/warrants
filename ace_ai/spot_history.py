@@ -69,14 +69,32 @@ def active(code, query=False):
             if not _ACTIVE[code]:_ACTIVE.pop(code)
         maintain()
 
-def usage():
+USAGE_SECONDS = 300      # 容量要掃過整個資料庫才量得準（資料庫越大越久）：量過的結果沿用 5 分鐘
+_MEASURED = {}           # {資料庫路徑: (量的時間, 大小, 當時用掉的頁數)}
+
+def _table_bytes(conn, fresh=False):
+    """現股表格（含索引）佔用的大小。沿用上次結果時，加上這段期間資料庫變大的量；
+    加上去之後跨過 80%／95% 就重新量再決定，達到上限（要淘汰資料）一律重新量。"""
+    page=conn.execute('PRAGMA page_size').fetchone()[0]
+    used=conn.execute('PRAGMA page_count').fetchone()[0]-conn.execute('PRAGMA freelist_count').fetchone()[0]
+    key=str(store.DB_PATH.resolve())
+    level=lambda n:sum(n>=MAX_BYTES*x for x in (.8,.95,1))
+    old=_MEASURED.get(key)
+    if old and not fresh and 0<=time.monotonic()-old[0]<USAGE_SECONDS:
+        size=old[1]+max(0,used-old[2])*page
+        if level(size)==level(old[1])<3:return size
+    marks=','.join('?' for _ in _TABLES)
+    size=conn.execute(f'''SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name IN
+        (SELECT name FROM sqlite_master WHERE tbl_name IN ({marks}))''',_TABLES).fetchone()[0]
+    _MEASURED[key]=(time.monotonic(),size,used)
+    return size
+
+def usage(fresh=False):
     """Measure allocated pages including indexes; freed pages are reusable by SQLite."""
     with store._LOCK, store._db() as conn:
         _schema(conn)
         try:
-            marks=','.join('?' for _ in _TABLES)
-            size=conn.execute(f'''SELECT COALESCE(SUM(pgsize),0) FROM dbstat WHERE name IN
-                (SELECT name FROM sqlite_master WHERE tbl_name IN ({marks}))''',_TABLES).fetchone()[0]
+            size=_table_bytes(conn,fresh)
             exact=True
         except Exception:
             # Conservative fallback; never silently estimate zero and keep downloading.
@@ -120,7 +138,7 @@ def maintain(today='',protect=()):
                     if isinstance(value,list):value=[c for c in value if c!=code]
                     elif isinstance(value,dict):value['codes']=[c for c in value.get('codes',[]) if c!=code]
                     conn.execute('UPDATE kv SET value=? WHERE key=?',(json.dumps(value),key))
-            conn.commit();removed.append(code);state=usage()
+            conn.commit();removed.append(code);state=usage(fresh=True)
     if removed:print('🗑️ 現股歷史LRU淘汰｜'+','.join(removed)+'｜未變更全市場日K或會員統計',flush=True)
     return dict(state,evicted=removed)
 
