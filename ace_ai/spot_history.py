@@ -71,6 +71,12 @@ def active(code, query=False):
 
 USAGE_SECONDS = 300      # 容量要掃過整個資料庫才量得準（資料庫越大越久）：量過的結果沿用 5 分鐘
 _MEASURED = {}           # {資料庫路徑: (量的時間, 大小, 當時用掉的頁數)}
+SMALL_BYTES = 50_000_000 # 資料庫比這個小，掃一次很快，照樣量
+
+def _whole_bytes(conn):
+    """整個資料庫用掉的大小（不含可以重複使用的空頁）；只看檔案開頭的紀錄，不用讀內容。"""
+    pages,free,page=(conn.execute('PRAGMA '+x).fetchone()[0] for x in ('page_count','freelist_count','page_size'))
+    return (pages-free)*page
 
 def _table_bytes(conn, fresh=False):
     """現股表格（含索引）佔用的大小。沿用上次結果時，加上這段期間資料庫變大的量；
@@ -90,12 +96,16 @@ def _table_bytes(conn, fresh=False):
     return size
 
 def usage(fresh=False):
-    """Measure allocated pages including indexes; freed pages are reusable by SQLite."""
+    """Measure allocated pages including indexes; freed pages are reusable by SQLite.
+
+    整個資料庫都還沒到 80%，現股表格就一定也沒到：不必為了算大小把分點資料整份讀過（讀過的內容會留在記憶體裡，
+    Railway 照樣計費）。這時 bytes 是整個資料庫的大小、exact=False；只會高估，提醒／暫停／淘汰的判斷都一樣。"""
     with store._LOCK, store._db() as conn:
         _schema(conn)
         try:
-            size=_table_bytes(conn,fresh)
-            exact=True
+            size=_whole_bytes(conn)
+            exact=not SMALL_BYTES<size<MAX_BYTES*.8
+            if exact:size=_table_bytes(conn,fresh)
         except Exception:
             # Conservative fallback; never silently estimate zero and keep downloading.
             size=conn.execute('PRAGMA page_count').fetchone()[0]*conn.execute('PRAGMA page_size').fetchone()[0]
@@ -118,7 +128,8 @@ def maintain(today='',protect=()):
         _schema(conn)
         row=conn.execute("SELECT value FROM kv WHERE key='spot_history_pruned_day'").fetchone()
         if not row or row[0] not in (today,json.dumps(today)):
-            for table in ('spot_branch_daily','spot_branch_days','spot_history_bars'):
+            conn.execute(store.DELETE_OLD_SPOT_ROWS,(cutoff,))
+            for table in ('spot_branch_days','spot_history_bars'):
                 conn.execute(f'DELETE FROM {table} WHERE date<?',(cutoff,))
             conn.execute("INSERT OR REPLACE INTO kv(key,value,updated_at) VALUES('spot_history_pruned_day',?,?)",(json.dumps(today),today))
         conn.commit()

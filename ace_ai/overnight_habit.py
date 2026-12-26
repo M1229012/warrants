@@ -55,43 +55,59 @@ def _priced_stocks():
         return 0
 
 
+def _count():
+    """把全部股票讀一遍，算出 (慣性表, 有成交量資料的股票檔數)。"""
+    stats = {}
+    for code, days, rows, volume in _stocks():
+        next_day, by_day = dict(zip(days, days[1:])), {}
+        for date, branch, net in rows:
+            by_day.setdefault(date, {})[branch] = float(net or 0)
+        for date, branches in by_day.items():
+            nxt, vol = next_day.get(date), volume.get((code, date))
+            if nxt is None or nxt not in by_day or not vol:
+                continue
+            for branch, net in branches.items():
+                if net < MIN_LOTS or net / vol < BIG_SHARE:
+                    continue
+                s = stats.setdefault(branch, {"checked": 0, "reverse": 0, "heavy_checked": 0, "heavy_reverse": 0,
+                                              "stocks": set(), "pcts": []})
+                heavy = net / vol >= HEAVY_SHARE
+                reversed_ = -by_day[nxt].get(branch, 0.0) >= net * REVERSE
+                s["checked"] += 1
+                s["heavy_checked"] += heavy
+                s["stocks"].add(code)
+                if reversed_:
+                    s["reverse"] += 1
+                    s["heavy_reverse"] += heavy
+                    s["pcts"].append(round(-by_day[nxt][branch] / net * 100))
+    table = {}
+    for branch, s in stats.items():
+        rate = s["reverse"] / s["checked"] * 100
+        if s["checked"] >= MIN_CHECKED and len(s["stocks"]) >= MIN_STOCKS and rate >= MIN_RATE:
+            table[branch] = {"checked": s["checked"], "reverse": s["reverse"], "rate": round(rate, 1),
+                             "heavy_checked": s["heavy_checked"], "heavy_reverse": s["heavy_reverse"],
+                             "stocks": len(s["stocks"]), "median_reverse_pct": median(s["pcts"]) if s["pcts"] else None}
+    return table, _priced_stocks()
+
+
 def habits(force=False):
     """{分點: {checked, reverse, rate, heavy_checked, heavy_reverse, stocks, median_reverse_pct}}；只回傳達到慣性門檻的分點。"""
     with _LOCK:
-        if not force and _CACHE["table"] is not None and time.time() - _CACHE["at"] < TTL:
-            return _CACHE["table"], _CACHE["stocks"]
-        stats = {}
-        for code, days, rows, volume in _stocks():
-            next_day, by_day = dict(zip(days, days[1:])), {}
-            for date, branch, net in rows:
-                by_day.setdefault(date, {})[branch] = float(net or 0)
-            for date, branches in by_day.items():
-                nxt, vol = next_day.get(date), volume.get((code, date))
-                if nxt is None or nxt not in by_day or not vol:
-                    continue
-                for branch, net in branches.items():
-                    if net < MIN_LOTS or net / vol < BIG_SHARE:
-                        continue
-                    s = stats.setdefault(branch, {"checked": 0, "reverse": 0, "heavy_checked": 0, "heavy_reverse": 0,
-                                                  "stocks": set(), "pcts": []})
-                    heavy = net / vol >= HEAVY_SHARE
-                    reversed_ = -by_day[nxt].get(branch, 0.0) >= net * REVERSE
-                    s["checked"] += 1
-                    s["heavy_checked"] += heavy
-                    s["stocks"].add(code)
-                    if reversed_:
-                        s["reverse"] += 1
-                        s["heavy_reverse"] += heavy
-                        s["pcts"].append(round(-by_day[nxt][branch] / net * 100))
-        table = {}
-        for branch, s in stats.items():
-            rate = s["reverse"] / s["checked"] * 100
-            if s["checked"] >= MIN_CHECKED and len(s["stocks"]) >= MIN_STOCKS and rate >= MIN_RATE:
-                table[branch] = {"checked": s["checked"], "reverse": s["reverse"], "rate": round(rate, 1),
-                                 "heavy_checked": s["heavy_checked"], "heavy_reverse": s["heavy_reverse"],
-                                 "stocks": len(s["stocks"]), "median_reverse_pct": median(s["pcts"]) if s["pcts"] else None}
-        _CACHE.update(at=time.time(), table=table, stocks=_priced_stocks())
-        return table, _CACHE["stocks"]
+        if force or _CACHE["table"] is None or time.time() - _CACHE["at"] >= TTL:
+            table, stocks = _count()
+            _CACHE.update(at=time.time(), table=table, stocks=stocks)
+        return _CACHE["table"], _CACHE["stocks"]
+
+
+def refresh():
+    """背景用：還沒算過、或再 30 分鐘就過期，先算好換上，會員發問時不用等它把全部股票讀一遍。
+    計算時不佔鎖，這段期間的問題照常用原本那份（還沒過期）。有重算回 True。"""
+    if _CACHE["table"] is not None and time.time() - _CACHE["at"] < TTL - 1800:
+        return False
+    table, stocks = _count()
+    with _LOCK:
+        _CACHE.update(at=time.time(), table=table, stocks=stocks)
+    return True
 
 
 def _limit_up(stock_code, date):

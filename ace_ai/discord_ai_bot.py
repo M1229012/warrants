@@ -5622,10 +5622,10 @@ def quota_exempt_ids() -> Set[str]:
 
 # 各檔案「這一批」才有的函式：少了代表那個檔案沒有一起上傳（還是舊版）
 REQUIRED_MODULE_API = {
-    "local_market_cache": ("accumulate_state", "update_state", "shared_reads", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
+    "local_market_cache": ("accumulate_state", "update_state", "shared_reads", "release_file_cache", "distinct_sql", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
                            "save_market_sessions", "market_sessions_between", "market_close_status", "liquidity_before"),
     "request_runtime": ("state", "new_state", "check_budget", "reserve_call", "scope", "CLOCK", "_LOCK",
-                        "paused", "on_delivered", "delivered", "run_until_deadline"),
+                        "paused", "on_delivered", "delivered", "run_until_deadline", "idle_seconds"),
     "price_adjustment": ("adjust_shares", "event_from_row"),
     "corporate_action_sources": ("twse_events",),
     "discord_access": ("_CHIP_WORD_RE", "require_sector"),
@@ -5642,6 +5642,8 @@ REQUIRED_MODULE_API = {
     "spot_chip": ("_official_trading_dates", "remember_history", "prefetch_history", "ensure_year"),
     "kline_patterns": ("detect", "names", "ai_pattern_facts", "user_triangle", "LAST_TRI_INFO"),
     "log_switch": ("enabled", "parse_command", "set_many", "status_text"),
+    "mem_report": ("rss_bytes", "container_bytes"),
+    "overnight_habit": ("refresh",),
     "sector_analysis": ("live_group_ranking", "market_request_from_ai"),
     # 11-03 測試版移植（族群排行、新族群名單、貢獻榜新版）：新檔案要一起上傳
     "sector_match": ("member_only", "member_groups", "match_parent"),
@@ -9912,6 +9914,10 @@ def _startup_warmup() -> None:
             print(f"📏 富果成交量單位校正：{tools.calibrate_fugle_volume_unit()}", flush=True)
         except Exception as exc:  # 校正失敗不影響上線
             print(f"⚠️ 富果成交量單位校正略過：{type(exc).__name__}: {exc}", flush=True)
+    try:
+        overnight_habit.refresh()   # 要把全部分點資料讀一遍：開機先算好，第一個問分點的人不用等
+    except Exception as exc:
+        print(f"⚠️ 預熱：隔日沖統計失敗｜{type(exc).__name__}: {exc}", flush=True)
     print(f"🔥 預熱完成｜{time.perf_counter() - started:.1f} 秒", flush=True)
 
 
@@ -10263,16 +10269,20 @@ def _tpex_institutional_loop(stop: threading.Event) -> None:
 
 
 MEMORY_RELEASE_SECONDS = tools._env_int("DISCORD_AI_MEM_RELEASE_SECONDS", 600)   # 0＝關閉
+CACHE_IDLE_SECONDS = 3600   # 平常這麼久沒人發問才放掉資料庫的暫存
 
 
 def _memory_release_loop(stop: threading.Event) -> None:
     """11-19 省 Railway 記憶體費：每 10 分鐘清掉已過期的快取，再把空出來的記憶體還給系統（malloc_trim）。
 
     只清「已過期」的快取，查詢結果與命中率不變；獨立一條執行緒，不佔其他背景工作的時間。
+    資料庫檔案讀過的內容會留在記憶體裡，也算錢：背景把全部分點資料讀完、或 1 小時沒人發問就請系統放掉；
+    有人在問的時候留著，回答才不會一直重讀磁碟。
     非 Linux（本機 Windows）沒有 malloc_trim 就只清快取。任何錯誤都只略過這一輪。
     """
     try:
         import mem_report
+        import request_runtime
     except Exception as exc:
         print(f"⚠️ 記憶體整理未啟動｜{type(exc).__name__}: {exc}", flush=True)
         return
@@ -10281,7 +10291,7 @@ def _memory_release_loop(stop: threading.Event) -> None:
         trim = ctypes.CDLL("libc.so.6").malloc_trim
     except Exception:
         trim = None
-    first = True
+    first = first_drop = True
     while not stop.wait(max(60, MEMORY_RELEASE_SECONDS)):
         try:
             before = mem_report.rss_bytes()
@@ -10293,6 +10303,13 @@ def _memory_release_loop(stop: threading.Event) -> None:
             if first or freed_mb >= 50:
                 print(f"🧹 記憶體整理：清掉過期快取 {swept} 筆｜RAM {before / 1024 / 1024:,.0f}MB → {after / 1024 / 1024:,.0f}MB", flush=True)
             first = False
+            recounted = overnight_habit.refresh()   # 會把全部分點資料讀一遍（開機預熱也會），讀完就放掉
+            if first_drop or recounted or request_runtime.idle_seconds() >= CACHE_IDLE_SECONDS:
+                whole = mem_report.container_bytes()
+                if local_market_cache.release_file_cache() and first_drop:   # 只記第一次，方便確認有沒有效
+                    first_drop = False
+                    print(f"🧹 資料庫暫存已放掉｜整個容器 {whole / 1024 / 1024:,.0f}MB → "
+                          f"{mem_report.container_bytes() / 1024 / 1024:,.0f}MB（之後不再逐次顯示）", flush=True)
         except Exception as exc:
             print(f"⚠️ 記憶體整理略過｜{type(exc).__name__}: {exc}", flush=True)
 

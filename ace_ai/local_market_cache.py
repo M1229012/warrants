@@ -31,6 +31,7 @@ if any("unittest" in str(a) for a in _sys.argv[:3]) and not str(DB_PATH.resolve(
     DB_PATH = Path(_tempfile.mkdtemp(prefix="ace_ai_test_db_")) / "ace_ai_market_cache.sqlite3"
 _LOCK = threading.RLock()
 _INITIALIZED = False
+_FILE_HANDLES: Dict[Tuple[int, int], int] = {}   # release_file_cache 用：{(磁碟, 檔案編號): 已打開的檔案}
 # 單日最高／最低價比值上限（台股漲跌幅 10%，新上市前 5 日無漲跌幅；超過這個比值視為來源錯誤）
 BAR_MAX_RANGE = max(1.2, float(os.getenv("DISCORD_AI_BAR_MAX_RANGE", "2.0") or 2.0))
 
@@ -69,6 +70,25 @@ def normalize_market(market: Any) -> str:
 
 # 兼容舊資料庫，讀取即可辨認，無須刪庫或更新所有歷史紀錄。
 _KNOWN_MARKET_SQL = "LOWER(TRIM(market)) IN ('twse','tse','tw','上市','tpex','otc','two','上櫃')"
+
+
+def release_file_cache() -> bool:
+    """請系統放掉資料庫檔案留在記憶體裡的暫存（Railway 算進記憶體費）。資料都在磁碟上，要用時會自己讀回來；
+    還沒寫進磁碟的部分系統不會丟。只有 Linux 有這個功能，其他系統不做事、回 False。
+
+    檔案打開後刻意不關：同一個程式把資料庫檔另外打開再關掉，會讓 SQLite 的檔案鎖失效。"""
+    advise = getattr(os, "posix_fadvise", None)
+    if advise is None:
+        return False
+    try:
+        info = DB_PATH.stat()
+        key = (info.st_dev, info.st_ino)
+        if key not in _FILE_HANDLES:
+            _FILE_HANDLES[key] = os.open(str(DB_PATH), os.O_RDONLY)
+        advise(_FILE_HANDLES[key], 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        return False
+    return True
 
 
 def _connect() -> sqlite3.Connection:
@@ -894,8 +914,21 @@ def spot_branch_history(branch_name: str, since: str) -> List[Dict[str, Any]]:
     return [{"stock_code": r[0], "date": r[1], "buy": float(r[2]), "sell": float(r[3]), "net": float(r[4])} for r in rows]
 
 
+def distinct_sql(table: str, column: str) -> str:
+    """某一欄不重複的值（由小到大）：用索引一個一個往下跳。結果和 SELECT DISTINCT 一樣，
+    但不必把上百萬列的索引整份讀過。欄位必須是某個索引的第一欄、而且不會是 NULL。"""
+    return (f"WITH RECURSIVE t(v) AS (SELECT MIN({column}) FROM {table} UNION ALL "
+            f"SELECT (SELECT MIN({column}) FROM {table} WHERE {column}>t.v) FROM t WHERE t.v IS NOT NULL) "
+            "SELECT v FROM t WHERE v IS NOT NULL")
+
+
+# 清掉某一天以前的現股分點：一檔一檔用索引找。只寫 WHERE date<? 會把整張表讀過一遍
+DELETE_OLD_SPOT_ROWS = ("DELETE FROM spot_branch_daily WHERE date<? AND stock_code IN ("
+                        + distinct_sql("spot_branch_daily", "stock_code") + ")")
+
+
 def spot_branch_names() -> List[str]:
-    return [r[0] for r in _read("SELECT DISTINCT branch_name FROM spot_branch_daily", ())]
+    return [r[0] for r in _read(distinct_sql("spot_branch_daily", "branch_name"), ())]
 
 
 # ============================================================
@@ -1168,7 +1201,7 @@ def daily_maintenance(today: str = "") -> Dict[str, int]:
                          "user_quota:" + cut(2)),
                         ("tpex_inst", "DELETE FROM kv WHERE key GLOB 'tpex_inst:*' AND key < ?",
                          "tpex_inst:" + cut(200)),
-                        ("spot_branch_daily", "DELETE FROM spot_branch_daily WHERE date < ?", cut(SPOT_KEEP_CALENDAR_DAYS)),
+                        ("spot_branch_daily", DELETE_OLD_SPOT_ROWS, cut(SPOT_KEEP_CALENDAR_DAYS)),
                         ("spot_branch_days", "DELETE FROM spot_branch_days WHERE date < ?", cut(SPOT_KEEP_CALENDAR_DAYS)),
                         # 舊版每 5 分鐘整包重寫的 JSON（改成資料表後就不再使用）；當天的先留著給當天讀
                         ("legacy_radar_snap", "DELETE FROM kv WHERE key LIKE 'radar_snap:%' AND key < ?",

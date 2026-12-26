@@ -22,6 +22,16 @@ def rss_bytes() -> int:
         return 0
 
 
+def container_bytes() -> int:
+    """整個容器佔用的記憶體（程式＋系統替檔案留的暫存），Railway 計費看這個；讀不到回 0。"""
+    for path in ("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory/memory.usage_in_bytes"):
+        try:
+            return int(Path(path).read_text())
+        except Exception:
+            continue
+    return 0
+
+
 def approx_size(obj: Any, depth: int = 0, seen=None) -> int:
     """大略位元組數：資料表、陣列算實際內容；容器往下算 3 層；同一物件只算一次。"""
     seen = seen if seen is not None else set()

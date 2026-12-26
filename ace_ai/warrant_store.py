@@ -295,7 +295,9 @@ def available() -> bool:
 
 
 def latest_date() -> str:
-    rows = _query("SELECT MAX(date) FROM bw_daily")
+    # 一家一家用索引找最新日期再取最大：直接 SELECT MAX(date) FROM bw_daily 會把整份索引讀過一遍
+    rows = _query("SELECT MAX((SELECT MAX(date) FROM bw_daily WHERE branch=v)) FROM ("
+                  + local_market_cache.distinct_sql("bw_daily", "branch") + ")")
     return str(rows[0][0] or "") if rows else ""
 
 

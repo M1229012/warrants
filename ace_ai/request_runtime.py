@@ -13,7 +13,14 @@ _LOCK = threading.RLock()
 def state():
     return getattr(CLOCK, 'state', None) or STATE.get()
 
+_ASKED = [time.monotonic()]   # 最近一次有人發問的時間（開機先算一次）
+
+def idle_seconds():
+    """已經多久沒有人發問（秒）。"""
+    return time.monotonic() - _ASKED[0]
+
 def new_state(seconds):
+    _ASKED[0] = time.monotonic()
     return {'deadline': time.monotonic() + seconds, 'calls': 0, 'cancelled': False}
 
 def check_budget(reserve=0):
