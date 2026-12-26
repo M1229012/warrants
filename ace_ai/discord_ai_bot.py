@@ -2293,6 +2293,23 @@ def _usage_tokens(response: Any) -> Tuple[int, int, str]:
 _AI_GATE = threading.local()   # 每題：allowed＝還能用 AI 解讀、used＝這題真的用了、blocked＝因額度被跳過
 
 
+def rerun_like_now(run: Callable[[], Any]) -> Callable[[], Any]:
+    """背景補完資料後「整題重算、換掉原圖」用：即時報價、題目、有沒有 AI 次數都和現在這題一樣，只有期限重新計算。
+    原本那題的期限到時多半已經過了，沿用的話工具全部逾時，換上的圖會少掉 K 線；沒帶即時報價則會少今天那一根。"""
+    context, ai_allowed = contextvars.copy_context(), getattr(_AI_GATE, "allowed", True)
+
+    def job() -> Any:
+        runtime = __import__("request_runtime")
+        _QUESTION_CLOCK.state = runtime.new_state(QUESTION_DEADLINE_SECONDS)
+        _AI_GATE.allowed, _AI_GATE.used, _AI_GATE.blocked = ai_allowed, False, False
+        try:
+            with runtime.scope(_QUESTION_CLOCK.state):
+                return run()
+        finally:
+            _QUESTION_CLOCK.state, _AI_GATE.allowed = None, True
+    return lambda: context.copy().run(job)       # 每次用新的一份：兩人同時問同一題會共用這個工作，可能同時執行
+
+
 def _record_gemini_usage(model: str, ok: bool, in_tokens: int = 0, out_tokens: int = 0) -> None:
     """每次實際打出去的 Gemini 請求都記到 SQLite（台北日期×模型）：估算額度與付費成本用。"""
     try:
@@ -5605,7 +5622,7 @@ def quota_exempt_ids() -> Set[str]:
 
 # 各檔案「這一批」才有的函式：少了代表那個檔案沒有一起上傳（還是舊版）
 REQUIRED_MODULE_API = {
-    "local_market_cache": ("accumulate_state", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
+    "local_market_cache": ("accumulate_state", "update_state", "recent_states", "stock_market", "stock_markets", "bars_fingerprint",
                            "save_market_sessions", "market_sessions_between", "market_close_status", "liquidity_before"),
     "request_runtime": ("state", "new_state", "check_budget", "reserve_call", "scope", "CLOCK", "_LOCK",
                         "paused", "on_delivered", "delivered", "run_until_deadline"),
@@ -5819,13 +5836,13 @@ class QuotaPolicy:
                 row["plain"] = int(row.get("plain", 0)) + 1
             self._save()
         if gift_id:
-            try:
-                used = local_market_cache.get_state(QUOTA_GIFT_USED_KEY, {}) or {}
+            def spend(used: Dict[str, Any]) -> None:
                 mine = used.setdefault(str(user), {})
                 mine[gift_id] = int(mine.get(gift_id, 0)) + 1
-                local_market_cache.set_state(QUOTA_GIFT_USED_KEY, used)
-            except Exception:
-                pass
+            try:
+                local_market_cache.update_state(QUOTA_GIFT_USED_KEY, spend)
+            except Exception as exc:         # 寧可這次沒扣到，也不可以蓋掉其他人的已用紀錄
+                print(f"⚠️ 贈送次數扣除失敗，這次不扣｜{exc}", flush=True)
 
     def first_ai_notice(self, user: str) -> bool:
         """AI 用完的提醒每個額度日只發一次。"""
@@ -5838,24 +5855,22 @@ class QuotaPolicy:
             self._save()
             return True
 
-    # ----- 管理員 -----
+    # ----- 管理員（讀寫失敗會丟 DBError：不可以把「讀不到」當成沒有紀錄，蓋掉原本的贈送與上限） -----
     @staticmethod
     def gift(kind: str, target: str, amount: int, by: str) -> Dict[str, Any]:
-        gifts = list(local_market_cache.get_state(QUOTA_GIFTS_KEY, []) or [])
         gift = {"id": uuid.uuid4().hex[:8], "type": kind, "target": str(target), "amount": int(amount), "by": str(by),
                 "at": tools.taipei_now().strftime("%Y-%m-%d %H:%M")}
-        gifts.append(gift)
-        local_market_cache.set_state(QUOTA_GIFTS_KEY, gifts)
+        local_market_cache.append_state_list(QUOTA_GIFTS_KEY, gift)
         return gift
 
     @staticmethod
     def set_role_limit(role: str, amount: Optional[int]) -> None:
-        limits = dict(local_market_cache.get_state(QUOTA_ROLE_LIMIT_KEY, {}) or {})
-        if amount is None:
-            limits.pop(str(role), None)
-        else:
-            limits[str(role)] = int(amount)
-        local_market_cache.set_state(QUOTA_ROLE_LIMIT_KEY, limits)
+        def change(limits: Dict[str, Any]) -> None:
+            if amount is None:
+                limits.pop(str(role), None)
+            else:
+                limits[str(role)] = int(amount)
+        local_market_cache.update_state(QUOTA_ROLE_LIMIT_KEY, change)
 
 
 QUOTA_MODE_LABELS = {"normal": "一般", "bonus": "下午加開", "emergency": "緊急縮減"}
@@ -6356,7 +6371,7 @@ class AceQueryEngine:
             access, frozen = self._access(), copy.deepcopy(parsed)
             result = replace(result, late_ai=None, spot_refresh=dict(
                 future=fut, expires=time.monotonic() + SPOT_REFRESH_SECONDS,
-                rerun=lambda: self._rerun_question(effective, frozen, access)))
+                rerun=rerun_like_now(lambda: self._rerun_question(effective, frozen, access))))
         # 只快取「資料全部成功、且 Gemini 沒有失敗」的回答，避免限流或逾時訊息被重複送出。
         # 現股歷史還沒補完的整合頁不快取：背景補完後下一題要看到完整 70 日，不能拿到舊的 1/70
         if (result.cacheable and not (self._access() and self._access().simulation)
@@ -6604,7 +6619,7 @@ class AceQueryEngine:
                     break
             result = replace(result, panels=panels, late_ai=None, spot_refresh=dict(
                 future=fut, expires=time.monotonic() + SPOT_REFRESH_SECONDS,
-                rerun=lambda: self._rerun_spot(parsed, question, access)))
+                rerun=rerun_like_now(lambda: self._rerun_spot(parsed, question, access))))
         if full and not simulation:
             self._bind_late_cache(result, key)
         if full and not simulation and result.cacheable and not cost_only:
@@ -10875,6 +10890,9 @@ def run_discord_bot(config: BotConfig) -> None:
                         f"（主模型剩 {engine._gemini_remaining_ratio():.0%}）"
         except ValueError as exc:
             text = str(exc)
+        except local_market_cache.DBError as exc:
+            print(f"⚠️ 額度設定存檔失敗｜{exc}", flush=True)
+            text = "資料庫讀寫失敗，這次沒有存檔，原本的設定都沒有變動。請稍後再試一次。"
         print(f"🎟️ 額度指令｜{interaction.user.id}｜{action.value}｜{name}｜{amount}｜{text[:80]}", flush=True)
         panels = None
         if action.value == "query" and not is_role:

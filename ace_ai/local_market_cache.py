@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 import pandas as pd
 
@@ -715,6 +715,32 @@ def append_state_list(key: str, record: Any, keep: int = 0) -> List[Any]:
                     raise
         except DBError:
             raise
+        except sqlite3.Error as exc:
+            raise DBError(f"寫入 {key} 失敗：{exc}") from exc
+
+
+def update_state(key: str, change: Callable[[Dict[str, Any]], Any]) -> Dict[str, Any]:
+    """kv 存的是字典時：在同一個 transaction 內 讀 → change(字典) 就地修改 → 寫回；兩人同時改也不會互相蓋掉。
+    讀寫失敗丟 DBError、內容損壞丟 StateCorrupt，不會把「讀不到」當成空的去覆蓋原本的設定。"""
+    with _LOCK:
+        try:
+            with _db() as conn:                          # 沒走到 COMMIT 就關閉連線＝自動還原
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT value FROM kv WHERE key=?", (str(key),)).fetchone()
+                try:
+                    data = json.loads(row[0]) if row else {}
+                except (TypeError, ValueError) as exc:
+                    raise StateCorrupt(f"{key} 內容無法解析：{exc}") from exc
+                if not isinstance(data, dict):
+                    raise StateCorrupt(f"{key} 不是字典（{type(data).__name__}）")
+                change(data)
+                conn.execute("INSERT INTO kv(key,value,updated_at) VALUES(?,?,?) "
+                             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                             (str(key), json.dumps(data, ensure_ascii=False, default=str),
+                              datetime.now(timezone.utc).isoformat()))
+                conn.execute("COMMIT")
+                return data
         except sqlite3.Error as exc:
             raise DBError(f"寫入 {key} 失敗：{exc}") from exc
 

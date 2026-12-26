@@ -3018,29 +3018,31 @@ def _bollinger_position(close: Optional[float], upper: Optional[float], mid: Opt
 MA_DEDUCTION_DAYS = _env_int("DISCORD_AI_MA_DEDUCTION_DAYS", 5)
 
 
-def tick_size(price: float) -> float:
-    """台股升降單位（證交所／櫃買普通股）。"""
+def tick_size(price: float, code: str = "") -> float:
+    """台股升降單位（證交所／櫃買）。代號 0 開頭（ETF、ETN、REITs）只分兩級：未滿 50 元 0.01、50 元以上 0.05。"""
     p = abs(float(price))
+    if is_fund_code(code):
+        return 0.01 if p < 50 else 0.05
     return 0.01 if p < 10 else 0.05 if p < 50 else 0.1 if p < 100 else 0.5 if p < 500 else 1.0 if p < 1000 else 5.0
 
 
-def tick_above(x: float) -> float:
+def tick_above(x: float, code: str = "") -> float:
     """嚴格高於 x 的第一個合法價位（「收至少 X」的 X）。"""
-    t = tick_size(x)
+    t = tick_size(x, code)
     v = (math.floor(x / t + 1e-9) + 1) * t
     return round(v, 2)
 
 
-def limit_prices(ref: float) -> Tuple[float, float]:
+def limit_prices(ref: float, code: str = "") -> Tuple[float, float]:
     """（跌停價, 漲停價）：參考價 ±10%，依升降單位往內捨入（一般情況；除權息參考價另計）。"""
     down, up = ref * 0.9, ref * 1.1
-    td, tu = tick_size(down), tick_size(up)
+    td, tu = tick_size(down, code), tick_size(up, code)
     return round(math.ceil(down / td - 1e-9) * td, 2), round(math.floor(up / tu + 1e-9) * tu, 2)
 
 
-def tomorrow_condition(now: str, rise_at: float) -> str:
+def tomorrow_condition(now: str, rise_at: float, code: str = "") -> str:
     """圖卡只寫明天的確切條件（後天以後依前一天實際收盤而變，不寫成確定門檻）。"""
-    p = tick_above(rise_at)
+    p = tick_above(rise_at, code)
     text = f"{p:,.2f}".rstrip("0").rstrip(".")
     return f"明天收至少 {text} " + ("才續揚" if now == "上揚" else "才轉揚")
 
@@ -3058,7 +3060,8 @@ def ma_flip_prices(deduction: float, n: int, ma: float) -> Tuple[float, float]:
     return deduction + n * FLAT_RATIO * m / (1 - FLAT_RATIO), deduction - n * FLAT_RATIO * m / (1 + FLAT_RATIO)
 
 
-def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 60), days: int = MA_DEDUCTION_DAYS) -> Dict[str, Any]:
+def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 60), days: int = MA_DEDUCTION_DAYS,
+                         code: str = "") -> Dict[str, Any]:
     """均線扣抵：明天的 MA_n 會移除 n 個交易日前那根收盤（扣抵價）。
 
     明日均線變化 ＝（明日收盤 − 扣抵價）÷ n，所以收盤高於扣抵價均線才會上揚。
@@ -3100,7 +3103,7 @@ def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 
             path.append("上揚" if ch > tol else "下彎" if ch < -tol else "走平")
             sim = new
         first_change = next((i for i, x in enumerate(path, 1) if x != now), None)
-        turn_text = tomorrow_condition(now, rise_at) if (first_change or now != "上揚") else ""
+        turn_text = tomorrow_condition(now, rise_at, code) if (first_change or now != "上揚") else ""
         projected = ma + sum(changes)
         high, low = max(deductions), min(deductions)
         above_close = ma > close
@@ -3137,12 +3140,12 @@ def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 
             "first_change_day": first_change,
             "change_dir": path[first_change - 1] if first_change else "",
             "first_down_day": next((i for i, x in enumerate(path, 1) if x == "下彎"), None),
-            "rise_price_tomorrow": _num(tick_above(rise_at)),
+            "rise_price_tomorrow": _num(tick_above(rise_at, code)),
             # 失敗值＝明天要扣掉的價格：上揚均線收盤低於它才轉彎；比跌停價還低＝跌停也續揚（強支撐）
             # 失敗值＝方向翻轉的門檻：上揚均線收盤要「高於」它才續揚；下彎均線收盤要「低於」它才續彎
             "fail_price": _num(rise_at if now == "上揚" else fall_at if now == "下彎" else deductions[0]),
-            "limit_proof": ("跌停也續揚" if now == "上揚" and limit_prices(close)[0] > rise_at
-                            else "漲停也續彎" if now == "下彎" and limit_prices(close)[1] < fall_at else ""),
+            "limit_proof": ("跌停也續揚" if now == "上揚" and limit_prices(close, code)[0] > rise_at
+                            else "漲停也續彎" if now == "下彎" and limit_prices(close, code)[1] < fall_at else ""),
             "ma_above_close": above_close,
             "signal": signal,
         }
@@ -3162,7 +3165,7 @@ def analyze_ma_deduction(df: pd.DataFrame, periods: Sequence[int] = (5, 10, 20, 
         result[f"MA{n}"].update({
             "deduct_trend": trend,
             "role_text": f"{role}至 {projected:,.2f}",
-            "hold_prices_3d": [_num(tick_above(r)) for r in rises[:3]],   # 10-08：真正續揚門檻（逐日模擬；後兩日依賴收盤不變假設）
+            "hold_prices_3d": [_num(tick_above(r, code)) for r in rises[:3]],   # 10-08：真正續揚門檻（逐日模擬；後兩日依賴收盤不變假設）
             "outlook": f"未來 {k} 日{trend}，{role}至 {projected:,.2f}（收盤不變推算）",
         })
     return result
@@ -3397,7 +3400,7 @@ def get_technical_analysis(stock_code: str) -> Dict[str, Any]:
         "moving_averages": {f"MA{n}": _ma_position(close, v) for n, v in ma_values.items()},
         "ma_alignment": _ma_alignment(ma_values),
         "ma20_cross_recent_3_days": _recent_ma_cross(df, "MA20"),
-        "ma_deduction": analyze_ma_deduction(df),
+        "ma_deduction": analyze_ma_deduction(df, code=code),
         "kd": {
             "K9": k9,
             "D9": d9,
@@ -5527,7 +5530,9 @@ def _branch_positions(canonical: str) -> Optional[Dict[str, Any]]:
                 pseudo[code] = {"name": f"（{row['event_code']} 事件 {len(items)} 檔權證，張數未拆分）", "stock": row["stock_code"]}
             records.append({"warrant": code, "stock": row["stock_code"], "date": day, "buy_sh": shares, "sell_sh": 0,
                             "buy_amt": int(float(row.get("buy_amount") or 0)), "sell_amt": 0, "source": "sheet_event"})
-    records.sort(key=lambda r: (r["date"], r["warrant"]))
+    # 同一天先算買進、再扣賣出（和歷史庫「一天一筆」的算法相同）；Sheet 的賣出明細排在事件前面，
+    # 不排的話沒庫存時賣出會扣不到，剩餘張數就算太多
+    records.sort(key=lambda r: (r["date"], r["warrant"], not r["buy_sh"]))
     # 標的：歷史庫有些列的標的股是空的 → 先用權證名稱表，再用權證基本資料的標的名稱反查代號
     real_codes = [r["warrant"] for r in records if not r["warrant"].startswith("~")]
     warrant_names = warrant_store.names(real_codes)
