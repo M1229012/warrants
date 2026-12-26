@@ -53,7 +53,7 @@ os.environ.setdefault("MOPS_IDENTITY_SEED_PATH", str(SCRIPT_DIR / "mops_warrant_
 os.environ.setdefault("IDENTITY_INDEX_CACHE_HOURS", "12")
 import warrant_broker_ma_history as base  # noqa: E402
 
-PROGRAM_VERSION = "2.0.1"
+PROGRAM_VERSION = "2.0.2"
 START_DAY = base.FINMIND_DOCUMENTED_START
 
 EVENT_MIN_AMOUNT = 1_000_000      # 單日淨買 ≥ 100 萬才算事件
@@ -81,7 +81,7 @@ MAX_UNMATCHED_AMOUNT_PCT = float(os.getenv("MAX_IDENTITY_UNMATCHED_PCT", "5"))
 
 SURVEY_EVERY = 8                  # 抽查：最近一年每隔幾個交易日抽一天
 SURVEY_SMALL_AMOUNT = 100_000     # 前 12 個抽查日，單日買同一檔股票從沒到 10 萬的就不再查
-SURVEY_MIN_EVENTS = 2             # 抽查至少抽到幾次大額買進，才值得查完整
+SURVEY_MIN_EVENTS = 1             # 抽查只要抽到 1 次大額買進，就查完整
 MAX_BRANCHES = max(int(os.getenv("MAX_BRANCHES", "").strip() or "0"), 0)     # 0＝不限家數
 MAX_LARGE_BRANCHES = 30           # 次數少、但曾單日買 500 萬以上的，最多再補幾家
 CONTINUED = os.getenv("CONTINUATION_DEPTH", "0").strip() not in ("", "0")    # 自動接續的那幾輪
@@ -1546,8 +1546,8 @@ def build_report(store: BranchStore, gate: QuotaGate, calendar: list[str], trade
     checks = [
         ("抽查", f"最近一年抽 {len(plan['survey'])} 天｜全部 {len(traders):,} 家｜有在買權證 {len(plan['active']):,} 家"
                 f"｜抽到大額買進 {plan['sampled']:,} 家"),
-        ("抽到大額買進但沒有往下查", f"{plan['skipped']:,} 家（{len(plan['survey'])} 天裡抽到不到 {SURVEY_MIN_EVENTS} 次，"
-                               f"一整年很難滿 {MIN_TRADES} 次" + (f"；或排在前 {MAX_BRANCHES} 名之後）" if MAX_BRANCHES else "）")),
+        ("有在買權證但沒有往下查", f"{len(plan['active']) - plan['sampled']:,} 家（{len(plan['survey'])} 天裡一次大額買進都沒抽到，"
+                              f"一整年很難滿 {MIN_TRADES} 次）" + (f"；另有 {plan['skipped']:,} 家排在前 {MAX_BRANCHES} 名之後" if MAX_BRANCHES else "")),
         ("前段期間的比較基準", f"隨機抽 {len(control)} 家合格分點，和表現無關"),
         ("權證市價來源", "整日股價表" if plan["whole_day"] else "逐檔權證股價"),
         ("資料不完整而排除的分點", f"{len(plan['picked']) - len(picked)} 家"),
